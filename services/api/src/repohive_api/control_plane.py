@@ -50,6 +50,7 @@ from repohive_db import (
 )
 from sqlalchemy import desc, func, select
 
+from .mobile_push import send_tenant_push
 from .runtime import Session, authenticate, lookup, scoped
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(authenticate)], tags=["control-plane"])
@@ -1113,6 +1114,17 @@ async def set_kill_switch(data: KillSwitchInput, request: Request, s: Session):
         },
     )
     await s.flush()
+    await send_tenant_push(
+        s,
+        title="Global Kill Switch Engaged" if data.active else "Global Kill Switch Released",
+        body=(
+            f"Automation halted ({canceled_count} runs canceled): {ws.kill_switch_reason}"
+            if data.active
+            else "Workspace automation has resumed."
+        ),
+        channel_id="alerts",
+        data={"route": "/dashboard/settings"},
+    )
     return KillSwitchStateDTO(
         active=ws.global_kill_switch,
         reason=ws.kill_switch_reason,

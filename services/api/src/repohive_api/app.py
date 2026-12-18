@@ -18,7 +18,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from temporalio.client import Client
 
-from . import auth, control_plane, routes, setup_routes, webhooks
+from . import auth, control_plane, mobile_push, routes, setup_routes, webhooks
 from .runs import dispatch
 from .runtime import ApiDependencies, MemoryStarter, TemporalStarter, scoped
 from .settings import ApiSettings
@@ -166,5 +166,6 @@ def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None
     app.include_router(setup_routes.manifest_callback_router)
     app.include_router(setup_routes.public)
     app.include_router(control_plane.router)
+    app.include_router(mobile_push.router)
     telemetry.instrument(app=app)
     return app

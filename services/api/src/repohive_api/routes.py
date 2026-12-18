@@ -42,6 +42,7 @@ from sqlalchemy import delete, text
 from sqlalchemy.exc import SQLAlchemyError
 from stripe import SignatureVerificationError
 
+from .mobile_push import send_tenant_push
 from .runs import dispatch, queue_run
 from .runtime import Session, authenticate, lookup, scoped
 
@@ -218,6 +219,15 @@ async def manual_run(request: Request, data: ManualRun):
             ),
             task_id=data.task_id,
         )
+    if data.require_approval:
+        async with request.app.state.db.tenant_session(run.tenant_id) as push_s:
+            await send_tenant_push(
+                push_s,
+                title="Approval Required",
+                body=f"{repo.full_name} ({data.agent}) requires your approval.",
+                channel_id="approvals",
+                data={"route": "/dashboard/approvals", "run_id": str(run.id)},
+            )
     await dispatch(request, run.id)
     return run
 

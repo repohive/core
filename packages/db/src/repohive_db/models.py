@@ -331,3 +331,21 @@ class PolicySnapshot(Scoped, Base):
         tenant_fk("repo_id", "repositories"),
         UniqueConstraint("repo_id", "version"),
     )
+
+
+class MobilePushToken(Scoped, Base):
+    __tablename__ = "mobile_push_tokens"
+    user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    token: Mapped[str] = mapped_column(unique=True)
+    platform: Mapped[str]
+    device_name: Mapped[str | None] = mapped_column(default=None)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now()
+    )
+    __table_args__ = (
+        Index("ix_mobile_push_tokens_tenant_enabled", "tenant_id", "enabled"),
+    )
