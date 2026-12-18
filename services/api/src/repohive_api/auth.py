@@ -1,0 +1,479 @@
+from __future__ import annotations
+
+import re
+import secrets
+from urllib.parse import urlencode
+from uuid import UUID, uuid4
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import RedirectResponse
+from pydantic import Field
+from repohive_contracts import (
+    AuthResponseDTO,
+    Mode,
+    SetupStatusDTO,
+    SetupStepDTO,
+    TenantDTO,
+    UserDTO,
+)
+from repohive_contracts.core import Contract
+from repohive_db import (
+    GithubInstallation,
+    Repository,
+    Tenant,
+    TenantMembership,
+    User,
+    UserSession,
+    WorkspaceSettings,
+)
+from sqlalchemy import delete, func, select
+
+from .control_plane import seed_dev_workspace_data
+from .runtime import authenticate
+from .security import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_DAYS,
+    hash_password,
+    hash_session_token,
+    issue_session_token,
+    parse_session_tenant,
+    sign_state,
+    verify_password,
+    verify_state,
+)
+from .settings import ApiSettings
+
+router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _slugify(value: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return (cleaned[:32] or "workspace") + "-" + secrets.token_hex(3)
+
+
+def _set_session_cookie(response: Response, token: str, settings: ApiSettings) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=settings.dashboard_url.startswith("https://"),
+        max_age=SESSION_TTL_DAYS * 86400,
+        path="/",
+    )
+
+
+async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
+    tid = s.info["tenant_id"]
+    ws = await s.get(WorkspaceSettings, tid)
+    install_count = (
+        await s.scalar(
+            select(func.count())
+            .select_from(GithubInstallation)
+            .where(GithubInstallation.tenant_id == tid)
+        )
+        or 0
+    )
+    repos_total = (
+        await s.scalar(
+            select(func.count()).select_from(Repository).where(Repository.tenant_id == tid)
+        )
+        or 0
+    )
+    repos_activated = (
+        await s.scalar(
+            select(func.count())
+            .select_from(Repository)
+            .where(Repository.tenant_id == tid, Repository.enabled.is_(True))
+        )
+        or 0
+    )
+
+    github_connected = bool(
+        install_count > 0
+        or (ws and ws.github_app_id and ws.github_private_key_enc)
+        or (settings.github_app_id and settings.github_private_key_pem.get_secret_value())
+    )
+    github_app_slug = (ws.github_app_slug if ws and ws.github_app_slug else None) or (
+        settings.github_app_slug or None
+    )
+
+    llm_mode = ws.llm_mode if ws else "byok"
+    llm_configured = bool(
+        llm_mode == "managed"
+        or (
+            ws
+            and (
+                ws.openai_api_key_enc
+                or ws.anthropic_api_key_enc
+                or ws.openrouter_api_key_enc
+            )
+        )
+    )
+    self_dogfood_repo = ws.self_dogfood_repo if ws else None
+    self_dogfood_active = bool(self_dogfood_repo)
+
+    steps = [
+        SetupStepDTO(
+            key="github",
+            label="Connect GitHub App",
+            done=github_connected,
+            detail=(
+                f"Connected ({github_app_slug})"
+                if github_connected and github_app_slug
+                else ("Connected" if github_connected else "Install or register your GitHub App")
+            ),
+        ),
+        SetupStepDTO(
+            key="llm",
+            label="Configure LLM Routing",
+            done=llm_configured,
+            detail=(
+                "Managed cloud routing active"
+                if llm_mode == "managed"
+                else (
+                    f"BYOK configured ({ws.default_model})"
+                    if llm_configured and ws
+                    else "Add an OpenAI, Anthropic, or OpenRouter key"
+                )
+            ),
+        ),
+        SetupStepDTO(
+            key="repos",
+            label="Activate Repositories",
+            done=repos_activated > 0,
+            detail=(
+                f"{repos_activated} of {repos_total} repositories active"
+                if repos_total > 0
+                else "Select a repository and deploy .agents/ config"
+            ),
+        ),
+        SetupStepDTO(
+            key="dogfood",
+            label="Self-Dogfood Bots",
+            done=self_dogfood_active,
+            detail=(
+                f"Active on {self_dogfood_repo}"
+                if self_dogfood_repo
+                else "Optional: let RepoHive maintain its own repository"
+            ),
+        ),
+    ]
+    return SetupStatusDTO(
+        github_connected=github_connected,
+        github_app_slug=github_app_slug,
+        llm_configured=llm_configured,
+        llm_mode=llm_mode,
+        repos_total=repos_total,
+        repos_activated=repos_activated,
+        self_dogfood_active=self_dogfood_active,
+        self_dogfood_repo=self_dogfood_repo,
+        completed=github_connected and llm_configured and repos_activated > 0,
+        steps=steps,
+    )
+
+
+class SignupInput(Contract):
+    email: str = Field(min_length=5, max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+    name: str = Field(min_length=1, max_length=120)
+    workspace_name: str | None = Field(default=None, max_length=120)
+
+
+class LoginInput(Contract):
+    email: str = Field(min_length=5, max_length=255)
+    password: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/signup", response_model=AuthResponseDTO, status_code=201)
+async def signup(request: Request, response: Response, data: SignupInput):
+    email = data.email.strip().lower()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(422, "Enter a valid email address")
+
+    settings = request.app.state.settings
+    db = request.app.state.db
+
+    async with db.raw_session() as raw:
+        existing = await raw.scalar(select(User).where(User.email == email))
+        if existing is not None:
+            raise HTTPException(409, "An account with this email already exists")
+
+        tid = uuid4()
+        tenant = Tenant(
+            id=tid,
+            slug=_slugify(data.workspace_name or data.name),
+            mode=Mode.SELF_HOSTED if settings.self_hosted else Mode.CLOUD,
+        )
+        user = User(
+            id=uuid4(),
+            email=email,
+            name=data.name.strip(),
+            password_hash=hash_password(data.password),
+            default_tenant_id=tid,
+        )
+        raw.add(tenant)
+        raw.add(user)
+
+    token, token_hash, expires_at = issue_session_token(tid)
+    async with db.tenant_session(tid) as s:
+        s.add(TenantMembership(tenant_id=tid, user_id=user.id, role="owner"))
+        s.add(WorkspaceSettings(tenant_id=tid))
+        s.add(
+            UserSession(
+                tenant_id=tid,
+                user_id=user.id,
+                token_hash=token_hash,
+                expires_at=expires_at,
+            )
+        )
+        await s.flush()
+        if settings.seed_demo_data:
+            await seed_dev_workspace_data(s, actor_email=email)
+        onboarding = await compute_setup_status(s, settings)
+
+    _set_session_cookie(response, token, settings)
+    return AuthResponseDTO(
+        user=UserDTO.model_validate(user),
+        tenant=TenantDTO.model_validate(tenant),
+        role="owner",
+        access_token=token,
+        onboarding=onboarding,
+    )
+
+
+@router.post("/login", response_model=AuthResponseDTO)
+async def login(request: Request, response: Response, data: LoginInput):
+    email = data.email.strip().lower()
+    settings = request.app.state.settings
+    db = request.app.state.db
+
+    async with db.raw_session() as raw:
+        user = await raw.scalar(select(User).where(User.email == email))
+        if user is None or not verify_password(data.password, user.password_hash):
+            raise HTTPException(401, "Invalid email or password")
+        tid = user.default_tenant_id or settings.default_tenant_id
+        tenant = await raw.get(Tenant, tid)
+        if tenant is None:
+            raise HTTPException(404, "Workspace not found")
+
+    token, token_hash, expires_at = issue_session_token(tid)
+    async with db.tenant_session(tid) as s:
+        membership = await s.scalar(
+            select(TenantMembership).where(
+                TenantMembership.tenant_id == tid, TenantMembership.user_id == user.id
+            )
+        )
+        role = membership.role if membership else "member"
+        s.add(
+            UserSession(
+                tenant_id=tid,
+                user_id=user.id,
+                token_hash=token_hash,
+                expires_at=expires_at,
+            )
+        )
+        await s.flush()
+        onboarding = await compute_setup_status(s, settings)
+
+    _set_session_cookie(response, token, settings)
+    return AuthResponseDTO(
+        user=UserDTO.model_validate(user),
+        tenant=TenantDTO.model_validate(tenant),
+        role=role,
+        access_token=token,
+        onboarding=onboarding,
+    )
+
+
+class LogoutResponse(Contract):
+    status: str
+
+
+@router.post("/logout", response_model=LogoutResponse)
+async def logout(request: Request, response: Response):
+    raw_token = request.cookies.get(SESSION_COOKIE_NAME)
+    auth_header = request.headers.get("authorization", "")
+    if not raw_token and auth_header.lower().startswith("bearer "):
+        raw_token = auth_header[7:].strip()
+
+    if raw_token:
+        tid = parse_session_tenant(raw_token)
+        if tid is not None:
+            async with request.app.state.db.tenant_session(tid) as s:
+                await s.execute(
+                    delete(UserSession).where(
+                        UserSession.tenant_id == tid,
+                        UserSession.token_hash == hash_session_token(raw_token),
+                    )
+                )
+
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return LogoutResponse(status="logged_out")
+
+
+@router.get("/me", response_model=AuthResponseDTO, dependencies=[Depends(authenticate)])
+async def me(request: Request):
+    settings = request.app.state.settings
+    db = request.app.state.db
+    tid: UUID = request.state.tenant_id
+    user_id: UUID | None = getattr(request.state, "user_id", None)
+
+    async with db.raw_session() as raw:
+        tenant = await raw.get(Tenant, tid)
+        if tenant is None:
+            raise HTTPException(404, "Workspace not found")
+        user = await raw.get(User, user_id) if user_id else None
+
+    async with db.tenant_session(tid) as s:
+        onboarding = await compute_setup_status(s, settings)
+        role = "owner"
+        if user is not None:
+            membership = await s.scalar(
+                select(TenantMembership).where(
+                    TenantMembership.tenant_id == tid, TenantMembership.user_id == user.id
+                )
+            )
+            if membership:
+                role = membership.role
+
+    if user is None:
+        user_dto = UserDTO(
+            id=UUID(int=0),
+            email="service@repohive.local",
+            name="Workspace Admin",
+            created_at=tenant.created_at,
+        )
+    else:
+        user_dto = UserDTO.model_validate(user)
+
+    return AuthResponseDTO(
+        user=user_dto,
+        tenant=TenantDTO.model_validate(tenant),
+        role=role,
+        access_token=None,
+        onboarding=onboarding,
+    )
+
+
+@router.get("/github/start")
+async def github_oauth_start(request: Request, next_path: str = Query(default="/dashboard")):
+    settings = request.app.state.settings
+    if (
+        not settings.github_oauth_client_id
+        or not settings.github_oauth_client_secret.get_secret_value()
+    ):
+        raise HTTPException(
+            503,
+            "GitHub OAuth is not configured on this server. Set GITHUB_OAUTH_CLIENT_ID and "
+            "GITHUB_OAUTH_CLIENT_SECRET, or sign in with email and password.",
+        )
+    state = sign_state(
+        settings.repohive_secret_key.get_secret_value(),
+        {"nonce": secrets.token_urlsafe(12), "next": next_path},
+    )
+    callback_url = f"{settings.api_public_url.rstrip('/')}/api/v1/auth/github/callback"
+    params = urlencode(
+        {
+            "client_id": settings.github_oauth_client_id,
+            "redirect_uri": callback_url,
+            "scope": "read:user user:email",
+            "state": state,
+        }
+    )
+    return RedirectResponse(f"https://github.com/login/oauth/authorize?{params}", status_code=302)
+
+
+@router.get("/github/callback")
+async def github_oauth_callback(
+    request: Request, code: str = Query(...), state: str = Query(...)
+):
+    settings = request.app.state.settings
+    secret = settings.repohive_secret_key.get_secret_value()
+    parsed = verify_state(secret, state)
+    if parsed is None:
+        raise HTTPException(400, "Invalid OAuth state")
+    if (
+        not settings.github_oauth_client_id
+        or not settings.github_oauth_client_secret.get_secret_value()
+    ):
+        raise HTTPException(503, "GitHub OAuth is not configured")
+
+    client: httpx.AsyncClient = request.app.state.github_http
+    token_resp = await client.post(
+        "https://github.com/login/oauth/access_token",
+        headers={"Accept": "application/json"},
+        json={
+            "client_id": settings.github_oauth_client_id,
+            "client_secret": settings.github_oauth_client_secret.get_secret_value(),
+            "code": code,
+        },
+    )
+    token_resp.raise_for_status()
+    gh_token = token_resp.json().get("access_token")
+    if not gh_token:
+        raise HTTPException(400, "GitHub OAuth exchange failed")
+
+    headers = {"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json"}
+    profile = (await client.get("https://api.github.com/user", headers=headers)).json()
+    gh_login = profile.get("login")
+    email = profile.get("email")
+    if not email:
+        emails = (await client.get("https://api.github.com/user/emails", headers=headers)).json()
+        primary = next((e["email"] for e in emails if e.get("primary")), None)
+        email = primary or f"{gh_login}@users.noreply.github.com"
+
+    db = request.app.state.db
+    async with db.raw_session() as raw:
+        user = await raw.scalar(
+            select(User).where((User.github_login == gh_login) | (User.email == email.lower()))
+        )
+        if user is None:
+            tid = uuid4()
+            tenant = Tenant(
+                id=tid,
+                slug=_slugify(gh_login or "github"),
+                mode=Mode.SELF_HOSTED if settings.self_hosted else Mode.CLOUD,
+            )
+            user = User(
+                id=uuid4(),
+                email=email.lower(),
+                name=profile.get("name") or gh_login or "GitHub User",
+                github_login=gh_login,
+                avatar_url=profile.get("avatar_url"),
+                default_tenant_id=tid,
+            )
+            raw.add(tenant)
+            raw.add(user)
+            is_new = True
+        else:
+            user.github_login = gh_login
+            user.avatar_url = profile.get("avatar_url") or user.avatar_url
+            tid = user.default_tenant_id or settings.default_tenant_id
+            is_new = False
+
+    token, token_hash, expires_at = issue_session_token(tid)
+    async with db.tenant_session(tid) as s:
+        if is_new:
+            s.add(TenantMembership(tenant_id=tid, user_id=user.id, role="owner"))
+            s.add(WorkspaceSettings(tenant_id=tid))
+        s.add(
+            UserSession(
+                tenant_id=tid,
+                user_id=user.id,
+                token_hash=token_hash,
+                expires_at=expires_at,
+            )
+        )
+
+    next_path = parsed.get("next", "/dashboard")
+    if not isinstance(next_path, str) or not next_path.startswith("/"):
+        next_path = "/dashboard"
+    redirect = RedirectResponse(
+        f"{settings.dashboard_url.rstrip('/')}{next_path}", status_code=302
+    )
+    _set_session_cookie(redirect, token, settings)
+    return redirect

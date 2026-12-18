@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "verify": {
+    "setup": "uv sync --all-packages --dev",
+    "commands": [
+      "uv run ruff check .",
+      "uv run pytest -q"
+    ],
+    "timeoutSec": 600
+  },
+  "triggers": {
+    "commands": {
+      "/repohive triage": "triage",
+      "/repohive fix": "fix",
+      "/repohive review": "review",
+      "/repohive rebase": "rebase",
+      "/repohive bump-deps": "bump_deps",
+      "/repohive plan": "plan",
+      "/repohive build": "build"
+    },
+    "labels": {
+      "agent:triage": "triage",
+      "agent:fix": "fix"
+    },
+    "allowedActors": [
+      "imTusharsingh"
+    ],
+    "authorAssociations": [
+      "OWNER",
+      "MEMBER",
+      "COLLABORATOR"
+    ]
+  },
+  "agents": {
+    "triage": {
+      "enabled": true,
+      "allow": [
+        "**"
+      ],
+      "deny": [],
+      "autoMerge": false
+    },
+    "fix": {
+      "enabled": true,
+      "allow": [
+        "packages/**",
+        "services/**",
+        "apps/**",
+        "tests/**"
+      ],
+      "deny": [
+        ".github/**",
+        ".agents/**",
+        "infra/terraform/**"
+      ],
+      "autoMerge": false
+    },
+    "review": {
+      "enabled": true,
+      "allow": [
+        "**"
+      ],
+      "deny": [],
+      "autoMerge": {
+        "authors": "maintainers",
+        "paths": [
+          "docs/**",
+          "tests/**"
+        ],
+        "requireChecks": [
+          "Python Lint & Tests",
+          "Dashboard Typecheck & Build"
+        ]
+      }
+    },
+    "rebase": {
+      "enabled": true,
+      "allow": [
+        "**"
+      ],
+      "deny": [
+        ".github/**",
+        ".agents/**"
+      ],
+      "autoMerge": false
+    },
+    "bump_deps": {
+      "enabled": true,
+      "allow": [
+        "pyproject.toml",
+        "uv.lock",
+        "apps/web/package.json",
+        "apps/web/pnpm-lock.yaml"
+      ],
+      "deny": [],
+      "autoMerge": false
+    },
+    "plan": {
+      "enabled": true,
+      "allow": [
+        "**"
+      ],
+      "deny": [],
+      "autoMerge": false
+    },
+    "build": {
+      "enabled": true,
+      "allow": [
+        "packages/**",
+        "services/**",
+        "apps/**",
+        "tests/**"
+      ],
+      "deny": [
+        ".github/**",
+        ".agents/**"
+      ],
+      "autoMerge": false,
+      "requireWriteApproval": true
+    }
+  },
+  "maxFilesChanged": 15,
+  "maxDiffLines": 1000,
+  "mentionPolicy": "neutralize"
+}

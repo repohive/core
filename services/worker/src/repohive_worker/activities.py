@@ -1,0 +1,429 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from pydantic import TypeAdapter
+from repohive_agents import AGENTS, AgentLoopOrchestrator, ApprovedTask
+from repohive_agents.orchestrator import verify_proposal
+from repohive_billing import UsageMeter, admit_run
+from repohive_contracts import AgentName, RepoEnvironment, RepoPolicy, RunStatus
+from repohive_contracts.workflow import JournalSeq, RunRef
+from repohive_db import (
+    AgentRun,
+    Database,
+    GithubInstallation,
+    PlanBoard,
+    PlanItem,
+    ProviderKey,
+    Repository,
+    RunStep,
+)
+from repohive_github import GitHubBaseReader, GitHubWriteGate, RepoAccess
+from repohive_llm import LLMRouter, Usage
+from repohive_policy import BaseConfiguration, load_configuration
+from repohive_policy.gates import enabled
+from repohive_sandbox import SandboxRunner
+from sqlalchemy import select
+from temporalio import activity
+
+
+def scoped(s, model):
+    return select(model).where(model.tenant_id == s.info["tenant_id"])
+
+
+async def get_step(s, ref, seq):
+    return await s.scalar(
+        scoped(s, RunStep).where(RunStep.run_id == ref.run_id, RunStep.seq == seq)
+    )
+
+
+async def save_step(s, ref, seq, kind, output, inputs=None, tokens=0):
+    step = await get_step(s, ref, seq)
+    if step is None:
+        step = RunStep(
+            tenant_id=ref.tenant_id, run_id=ref.run_id, seq=seq, kind=kind, input=inputs or {}
+        )
+        s.add(step)
+    step.output, step.cost_tokens = output, tokens
+    return step
+
+
+async def run_row(s, ref):
+    return (await s.scalars(scoped(s, AgentRun).where(AgentRun.id == ref.run_id))).one()
+
+
+@dataclass
+class SandboxLease:
+    runner: SandboxRunner
+    config: BaseConfiguration
+
+
+class AgentActivities:
+    def __init__(
+        self,
+        database: Database,
+        repo_access: Callable[[GithubInstallation, Repository], RepoAccess],
+        runner_factory: Callable[[], SandboxRunner],
+        router: LLMRouter,
+        *,
+        sandbox_queue: str,
+        self_hosted: bool = False,
+    ):
+        self.db, self.repo_access = database, repo_access
+        self.runner_factory, self.router = runner_factory, router
+        self.sandbox_queue, self.self_hosted = sandbox_queue, self_hosted
+        self.leases: dict[RunRef, SandboxLease] = {}
+
+    async def _access(self, s, run):
+        repo = (await s.scalars(scoped(s, Repository).where(Repository.id == run.repo_id))).one()
+        install = (
+            await s.scalars(
+                scoped(s, GithubInstallation).where(GithubInstallation.id == repo.installation_id)
+            )
+        ).one()
+        if not repo.enabled or install.suspended_at:
+            raise PermissionError("Repository or installation disabled")
+        return self.repo_access(install, repo)
+
+    async def _task(self, s, run):
+        if run.agent != "build":
+            return None
+        item = await s.scalar(
+            scoped(s, PlanItem)
+            .join(PlanBoard, PlanItem.board_id == PlanBoard.id)
+            .where(PlanItem.id == run.task_id, PlanBoard.repo_id == run.repo_id)
+        )
+        if not item or item.status != "approved":
+            raise PermissionError("Build task is not approved")
+        if item.depends_on:
+            completed = await s.scalars(
+                scoped(s, PlanItem)
+                .where(PlanItem.board_id == item.board_id, PlanItem.status == "done")
+                .with_only_columns(PlanItem.key)
+            )
+            if set(item.depends_on) - set(completed):
+                raise PermissionError("Build task has unfinished dependencies")
+        return ApprovedTask(item.key, tuple(item.file_scope))
+
+    @activity.defn
+    async def fetch_base_policy(self, ref: RunRef) -> dict:
+        async with self.db.tenant_session(ref.tenant_id) as s:
+            byok = bool(await s.scalar(scoped(s, ProviderKey).limit(1)))
+            run = await admit_run(s, ref.run_id, byok=byok, is_self_hosted=self.self_hosted)
+            access = await self._access(s, run)
+            context = (await get_step(s, ref, JournalSeq.DISPATCH)).input
+            config = await load_configuration(GitHubBaseReader(access, run.base_sha))
+            rule = enabled(config.policy, TypeAdapter(AgentName).validate_python(run.agent))
+            require_approval = rule.require_write_approval or bool(context.get("require_approval"))
+            await self._task(s, run)
+            await save_step(
+                s,
+                ref,
+                JournalSeq.BASE_POLICY,
+                "base_policy",
+                dict(
+                    base_sha=config.base_sha,
+                    policy=config.policy.model_dump(mode="json"),
+                    environment=config.environment.model_dump(mode="json"),
+                    skills=config.skills,
+                    byok=byok,
+                    require_approval=require_approval,
+                    repository_id=access.repository_id,
+                    installation_id=access.installation_id,
+                ),
+            )
+        return {
+            "queue": self.sandbox_queue,
+            "require_approval": require_approval,
+        }
+
+    @activity.defn
+    async def provision_sandbox_and_clone(self, ref: RunRef) -> RunRef:
+        if ref in self.leases:
+            raise RuntimeError("Run already owns a sandbox")
+        async with self.db.tenant_session(ref.tenant_id) as s:
+            run = await run_row(s, ref)
+            access = await self._access(s, run)
+            info = (await get_step(s, ref, JournalSeq.BASE_POLICY)).output
+            context = (await get_step(s, ref, JournalSeq.DISPATCH)).input
+            config = BaseConfiguration(
+                run.base_sha,
+                RepoPolicy.model_validate(info["policy"]),
+                RepoEnvironment.model_validate(info["environment"]),
+                info["skills"],
+            )
+            started = datetime.now(UTC)
+            await save_step(
+                s,
+                ref,
+                JournalSeq.CHECKOUT,
+                "checkout",
+                {
+                    "started": started.isoformat(),
+                    "max_seconds": min(config.environment.timeout_seconds, 1800),
+                },
+            )
+        runner = self.runner_factory()
+        self.leases[ref] = SandboxLease(runner, config)
+        try:
+            await runner.start(config.environment)
+            async with access.tokens.clone_grant(
+                access.installation_id, access.repository_id, access.full_name
+            ) as grant:
+                await runner.clone_repo(
+                    f"https://github.com/{access.full_name}.git",
+                    run.base_sha,
+                    grant,
+                    extra_sha=context.get("head_sha")
+                    if run.agent in {"review", "rebase"}
+                    else None,
+                )
+            # The grant has been revoked. Check the isolated checkout before any repo commands execute.
+            check = await runner.exec(
+                'git rev-parse --git-dir >/dev/null && test -z "$(git remote)" && '
+                "! git config --get-regexp '^(credential\\.|http\\..*extraheader)' >/dev/null && "
+                'test ! -e "$HOME/.git-credentials" && test ! -e "$HOME/.netrc"'
+            )
+            if check.returncode:
+                raise PermissionError("Checkout credential scrub check failed")
+        except BaseException:
+            await self.cleanup_sandbox(ref)
+            raise
+        return ref
+
+    @activity.defn
+    async def run_agent_loop(self, ref: RunRef) -> None:
+        lease = self.leases[ref]
+        async with self.db.tenant_session(ref.tenant_id) as s:
+            run = await run_row(s, ref)
+            task = await self._task(s, run)
+            context = (await get_step(s, ref, JournalSeq.DISPATCH)).input
+            byok = (await get_step(s, ref, JournalSeq.BASE_POLICY)).output["byok"]
+        seq = JournalSeq.CHECKOUT
+
+        async def journal(kind, inputs, output, tokens):
+            nonlocal seq
+            seq += 1
+            async with self.db.tenant_session(ref.tenant_id) as s:
+                await save_step(s, ref, seq, kind, output, inputs, tokens)
+
+        usage = Usage()
+        output = {}
+        try:
+            async with asyncio.timeout(min(1800, lease.config.environment.timeout_seconds)):
+                proposal = await AgentLoopOrchestrator(self.router, lease.runner).run_prepared(
+                    agent=run.agent,
+                    tenant_id=ref.tenant_id,
+                    config=lease.config,
+                    request=context["request"],
+                    head_sha=context.get("head_sha"),
+                    task=task,
+                    byok=byok,
+                    journal=journal,
+                    usage=usage,
+                )
+            output = dict(
+                report=proposal.report.model_dump(mode="json"),
+                snapshot=proposal.snapshot,
+                changes=proposal.changes,
+                file_modes=proposal.file_modes,
+            )
+        finally:
+            async with self.db.tenant_session(ref.tenant_id) as s:
+                await save_step(
+                    s,
+                    ref,
+                    JournalSeq.PROPOSAL,
+                    "agent_loop",
+                    {
+                        **output,
+                        "usage": dict(
+                            prompt_tokens=usage.prompt_tokens,
+                            completion_tokens=usage.completion_tokens,
+                            cost_usd=str(usage.cost_usd),
+                            source="byok" if byok else "managed",
+                        ),
+                    },
+                )
+
+    @activity.defn
+    async def run_verify_commands(self, ref: RunRef) -> str:
+        lease = self.leases[ref]
+        async with self.db.tenant_session(ref.tenant_id) as s:
+            run = await run_row(s, ref)
+            run.status = RunStatus.VERIFYING
+            proposal = (await get_step(s, ref, JournalSeq.PROPOSAL)).output
+        status, results = await verify_proposal(lease.runner, lease.config, proposal["snapshot"])
+        async with self.db.tenant_session(ref.tenant_id) as s:
+            run = await run_row(s, ref)
+            report = proposal["report"].copy()
+            if "verification" in report:
+                report["verification"] = status
+            run.report = AGENTS[run.agent].report.model_validate(report).model_dump(mode="json")
+            await save_step(
+                s,
+                ref,
+                JournalSeq.VERIFY,
+                "verify",
+                {"status": status, "commands": [asdict(r) for r in results]},
+            )
+        return status
+
+    @activity.defn
+    async def execute_write_gate(self, ref: RunRef, approver: str | None = None) -> None:
+        async with self.db.tenant_session(ref.tenant_id) as s:
+            run = await run_row(s, ref)
+            context = (await get_step(s, ref, JournalSeq.DISPATCH)).input
+            info = (await get_step(s, ref, JournalSeq.BASE_POLICY)).output
+            verification = (await get_step(s, ref, JournalSeq.VERIFY)).output["status"]
+            if verification not in {"passed", "skipped"} or (
+                info["require_approval"] and not approver
+            ):
+                raise PermissionError("Write requires verification and any requested approval")
+            previous = await get_step(s, ref, JournalSeq.WRITE)
+            if previous:
+                if previous.output["state"] == "complete":
+                    return
+                raise RuntimeError("Prior GitHub write needs reconciliation")
+            proposal = (await get_step(s, ref, JournalSeq.PROPOSAL)).output
+            access = await self._access(s, run)
+            task = await self._task(s, run)
+
+        async def authorized():
+            async with self.db.tenant_session(ref.tenant_id) as s:
+                current = await self._access(s, run)
+                if (
+                    current.repository_id != info["repository_id"]
+                    or current.installation_id != info["installation_id"]
+                ):
+                    return False
+                if task != await self._task(s, run):
+                    return False
+            if info["require_approval"] and (not approver or not await current.can_push(approver)):
+                return False
+            return not context.get("actor") or await current.can_push(context["actor"])
+
+        if not await authorized():
+            raise PermissionError("Write authorization revoked")
+        spec = AGENTS[run.agent]
+        gate = await GitHubWriteGate.from_base(
+            GitHubBaseReader(access, run.base_sha),
+            run.agent,
+            spec.report.model_validate(run.report),
+            run.id,
+            authorized,
+            task_scope=task.file_scope if task else (),
+        )
+        _, actions = spec.finish(
+            gate.report.model_dump(),
+            bool(proposal["changes"]),
+            verification,
+            bool(enabled(gate.config.policy, run.agent).auto_merge),
+        )
+        number = context.get("number")
+        outcomes = []
+        # The unique journal slot is committed before the first external side effect.
+        # Concurrent deliveries cannot both claim it, even on SQLite.
+        async with self.db.tenant_session(ref.tenant_id) as s:
+            (await run_row(s, ref)).status = RunStatus.WRITING
+            s.add(
+                RunStep(
+                    tenant_id=ref.tenant_id,
+                    run_id=ref.run_id,
+                    seq=JournalSeq.WRITE,
+                    kind="github_write",
+                    input={"approver": approver},
+                    output={"state": "started", "actions": []},
+                )
+            )
+
+        for action in actions:
+            kind = action.kind
+            async with self.db.tenant_session(ref.tenant_id) as s:
+                await save_step(
+                    s,
+                    ref,
+                    JournalSeq.WRITE,
+                    "github_write",
+                    {"state": "started", "pending": kind, "actions": outcomes},
+                )
+            outcome = {"action": kind}
+            if kind == "comment" and number:
+                await gate.comment(number, gate.report.summary)
+            elif kind == "add_labels" and number:
+                await gate.labels(number, add=action.values["labels"])
+            elif kind == "commit_files":
+                await gate.commit_files(proposal["changes"], file_modes=proposal["file_modes"])
+            elif kind == "open_pr":
+                await gate.open_pr(
+                    context["base_branch"], action.values["title"], gate.report.summary
+                )
+            elif kind == "update_rebased_pr":
+                await gate.update_rebased_pr(number, context["head_sha"])
+            elif kind == "review":
+                await gate.review(number, context["head_sha"])
+            elif kind == "evaluate_merge":
+                try:
+                    await gate.merge(number, expected_head=context["head_sha"])
+                except PermissionError as exc:
+                    outcome["blocked"] = str(exc)
+            elif kind == "save_plan":
+                await self._save_plan(ref, run, number, action.values["tasks"])
+            elif kind == "handoff":
+                outcome["suggested_agent"] = action.values["agent"]
+            elif number is None and kind in {"comment", "add_labels"}:
+                outcome["skipped"] = "No issue target"
+            outcomes.append(outcome)
+        async with self.db.tenant_session(ref.tenant_id) as s:
+            await save_step(
+                s, ref, JournalSeq.WRITE, "github_write", {"state": "complete", "actions": outcomes}
+            )
+
+    async def _save_plan(self, ref, run, number, tasks):
+        async with self.db.tenant_session(ref.tenant_id) as s:
+            board = PlanBoard(tenant_id=ref.tenant_id, repo_id=run.repo_id, issue_number=number)
+            s.add(board)
+            await s.flush()
+            for index, task in enumerate(tasks):
+                s.add(PlanItem(tenant_id=ref.tenant_id, board_id=board.id, position=index, **task))
+
+    @activity.defn
+    async def cleanup_sandbox(self, ref: RunRef) -> None:
+        lease = self.leases.get(ref)
+        if lease:
+            await lease.runner.stop()
+            async with self.db.tenant_session(ref.tenant_id) as s:
+                await save_step(
+                    s,
+                    ref,
+                    JournalSeq.CLEANUP,
+                    "cleanup",
+                    {"stopped": datetime.now(UTC).isoformat()},
+                )
+            self.leases.pop(ref, None)
+
+    @activity.defn
+    async def record_usage(self, ref: RunRef, status: str) -> None:
+        async with self.db.tenant_session(ref.tenant_id) as s:
+            run = await run_row(s, ref)
+            if run.finished_at:
+                return
+            now = datetime.now(UTC)
+            checkout = await get_step(s, ref, JournalSeq.CHECKOUT)
+            seconds = Decimal(0)
+            if checkout:
+                cleanup = await get_step(s, ref, JournalSeq.CLEANUP)
+                stop = datetime.fromisoformat(cleanup.output["stopped"]) if cleanup else now
+                elapsed = (
+                    stop - datetime.fromisoformat(checkout.output["started"])
+                ).total_seconds()
+                seconds = Decimal(str(max(0, min(elapsed, checkout.output["max_seconds"]))))
+            loop = await get_step(s, ref, JournalSeq.PROPOSAL)
+            usage = dict(loop.output["usage"]) if loop else {}
+            usage["cost_usd"] = Decimal(usage.get("cost_usd", 0))
+            await UsageMeter(s).record(run.id, "final", runs=1, sandbox_seconds=seconds, **usage)
+            run.status, run.finished_at = RunStatus(status), now

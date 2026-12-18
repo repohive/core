@@ -1,0 +1,143 @@
+import hmac
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Protocol
+from uuid import UUID
+
+import httpx
+from fastapi import Depends, HTTPException, Request, Security
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from repohive_billing import StripeBillingService
+from repohive_contracts.workflow import RunRef
+from repohive_db import Database, GithubInstallation, Repository, UserSession
+from repohive_github import RepoAccess
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from temporalio.client import Client
+from temporalio.common import WorkflowIDReusePolicy
+from temporalio.exceptions import WorkflowAlreadyStartedError
+
+from .security import SESSION_COOKIE_NAME, hash_session_token, parse_session_tenant
+
+
+class WorkflowStarter(Protocol):
+    async def start(self, workflow_id: str, ref: RunRef) -> None: ...
+
+
+class TemporalStarter:
+    def __init__(self, client: Client, queue: str):
+        self.client, self.queue = client, queue
+
+    async def start(self, workflow_id: str, ref: RunRef) -> None:
+        try:
+            await self.client.start_workflow(
+                "AgentRunWorkflow",
+                ref,
+                id=workflow_id,
+                task_queue=self.queue,
+                rpc_timeout=timedelta(seconds=5),
+                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+            )
+        except WorkflowAlreadyStartedError:
+            pass
+
+
+class MemoryStarter:
+    def __init__(self):
+        self.runs: dict[str, RunRef] = {}
+
+    async def start(self, workflow_id: str, ref: RunRef) -> None:
+        self.runs.setdefault(workflow_id, ref)
+
+
+@dataclass
+class ApiDependencies:
+    database: Database | None = None
+    workflow_starter: WorkflowStarter | None = None
+    repo_access: Callable[[GithubInstallation, Repository], RepoAccess] | None = None
+    billing: StripeBillingService | None = None
+    github_http_client: httpx.AsyncClient | None = None
+
+
+async def _resolve_user_session(request: Request, raw_token: str) -> bool:
+    tid = parse_session_tenant(raw_token)
+    if tid is None:
+        return False
+    token_hash = hash_session_token(raw_token)
+    now = datetime.now(UTC)
+    async with request.app.state.db.tenant_session(tid) as s:
+        row = await s.scalar(
+            select(UserSession).where(
+                UserSession.tenant_id == tid, UserSession.token_hash == token_hash
+            )
+        )
+        if row is None:
+            return False
+        exp = row.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=UTC)
+        if exp <= now:
+            return False
+        request.state.tenant_id = row.tenant_id
+        request.state.user_id = row.user_id
+        request.state.session_id = row.id
+        return True
+
+
+async def authenticate(
+    request: Request,
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None, Security(HTTPBearer(auto_error=False))
+    ],
+) -> None:
+    settings = request.app.state.settings
+    if credentials:
+        token = settings.api_bearer_token
+        if token and token.get_secret_value():
+            if hmac.compare_digest(
+                credentials.credentials.encode(), token.get_secret_value().encode()
+            ):
+                request.state.tenant_id = settings.default_tenant_id
+                request.state.user_id = None
+                request.state.session_id = None
+                return
+        if await _resolve_user_session(request, credentials.credentials):
+            return
+        raise HTTPException(
+            401, "Invalid authentication credentials", headers={"WWW-Authenticate": "Bearer"}
+        )
+
+    cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
+    if cookie_token and await _resolve_user_session(request, cookie_token):
+        return
+
+    if settings.dev_auth and not (
+        settings.api_bearer_token and settings.api_bearer_token.get_secret_value()
+    ):
+        request.state.tenant_id = settings.default_tenant_id
+        request.state.user_id = None
+        request.state.session_id = None
+        return
+
+    raise HTTPException(401, "Authentication required", headers={"WWW-Authenticate": "Bearer"})
+
+
+async def session(request: Request) -> AsyncIterator[AsyncSession]:
+    tid = getattr(request.state, "tenant_id", None) or request.app.state.settings.default_tenant_id
+    async with request.app.state.db.tenant_session(tid) as s:
+        yield s
+
+
+Session = Annotated[AsyncSession, Depends(session)]
+
+
+def scoped(s, model):
+    return select(model).where(model.tenant_id == s.info["tenant_id"])
+
+
+async def lookup(s, model, row_id: UUID):
+    row = await s.scalar(scoped(s, model).where(model.id == row_id))
+    if row is None:
+        raise HTTPException(404, f"{model.__name__} not found")
+    return row

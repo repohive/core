@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python:
+    name: Python Lint, Architecture & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Sync workspace
+        run: uv sync --all-packages --dev
+      - name: Ruff check
+        run: uv run ruff check .
+      - name: Import boundary check
+        run: uv run lint-imports
+      - name: Pytest
+        run: uv run pytest -q
+      - name: Validate dogfooding .agents config
+        run: |
+          uv run python -c "
+          import json
+          from pathlib import Path
+          from repohive_contracts import RepoPolicy, RepoEnvironment
+          RepoPolicy.model_validate(json.loads(Path('.agents/policy.json').read_text()))
+          RepoEnvironment.model_validate(json.loads(Path('.agents/environment.json').read_text()))
+          print('Validated .agents/policy.json and .agents/environment.json')
+          "
+
+  docker:
+    name: Docker Build & Compose Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate docker-compose.yml
+        run: docker compose config --quiet
+      - name: Build API image
+        run: docker build -f infra/docker/Dockerfile.api -t repohive-api:ci .
+      - name: Build Worker image
+        run: docker build -f infra/docker/Dockerfile.worker -t repohive-worker:ci .

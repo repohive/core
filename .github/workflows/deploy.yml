@@ -1,0 +1,105 @@
+name: Deploy Core
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Deploy core (api + worker) via OCI Run Command
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check OCI deployment configuration
+        id: check
+        env:
+          OCI_INSTANCE_OCID: ${{ secrets.OCI_INSTANCE_OCID }}
+        run: |
+          if [ -z "$OCI_INSTANCE_OCID" ]; then
+            echo "::notice::OCI_INSTANCE_OCID secret is not configured yet — skipping deployment."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install OCI CLI
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          python3 -m pip install --quiet oci-cli
+
+      - name: Configure OCI credentials
+        if: steps.check.outputs.configured == 'true'
+        env:
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.oci
+          printf '%s
+' "$OCI_PRIVATE_KEY" > ~/.oci/oci_api_key.pem
+          chmod 600 ~/.oci/oci_api_key.pem
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=$OCI_USER_OCID
+          fingerprint=$OCI_FINGERPRINT
+          tenancy=$OCI_TENANCY_OCID
+          region=$OCI_REGION
+          key_file=$HOME/.oci/oci_api_key.pem
+          EOF
+          chmod 600 ~/.oci/config
+
+      - name: Trigger OCI Instance Agent Run Command
+        if: steps.check.outputs.configured == 'true'
+        env:
+          OCI_INSTANCE_OCID: ${{ secrets.OCI_INSTANCE_OCID }}
+          OCI_COMPARTMENT_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+        run: |
+          cat > /tmp/oci-command.json <<'EOF'
+          {
+            "compartmentId": "__COMPARTMENT__",
+            "displayName": "deploy-repohive-core",
+            "executionTimeOutInSeconds": 600,
+            "target": {
+              "instanceId": "__INSTANCE__"
+            },
+            "content": {
+              "source": {
+                "sourceType": "TEXT",
+                "text": "set -euo pipefail\ncd /opt/repohive/core\ngit fetch origin main\ngit reset --hard origin/main\ncp docker-compose.prod.yml /opt/repohive/docker-compose.prod.yml\ncd /opt/repohive\ndocker compose -f docker-compose.prod.yml up -d --build api worker\ndocker compose -f docker-compose.prod.yml exec -T api alembic upgrade head\n"
+              },
+              "output": {
+                "outputType": "TEXT"
+              }
+            }
+          }
+          EOF
+          sed -i "s|__COMPARTMENT__|$OCI_COMPARTMENT_OCID|g; s|__INSTANCE__|$OCI_INSTANCE_OCID|g" /tmp/oci-command.json
+          CMD_ID=$(oci instance-agent command create --from-json file:///tmp/oci-command.json --query 'data.id' --raw-output)
+          echo "Created OCI command: $CMD_ID"
+          for i in $(seq 1 40); do
+            STATE=$(oci instance-agent command-execution get --command-id "$CMD_ID" --instance-id "$OCI_INSTANCE_OCID" --query 'data."lifecycle-state"' --raw-output 2>/dev/null || echo "IN_PROGRESS")
+            echo "[$i/40] State: $STATE"
+            if [ "$STATE" = "SUCCEEDED" ]; then
+              break
+            elif [ "$STATE" = "FAILED" ] || [ "$STATE" = "TIMED_OUT" ] || [ "$STATE" = "CANCELED" ]; then
+              oci instance-agent command-execution get --command-id "$CMD_ID" --instance-id "$OCI_INSTANCE_OCID"
+              exit 1
+            fi
+            sleep 10
+          done
+
+      - name: Health check live API
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS https://platform.repohive.stashdev.com/api/v1/health; then
+              echo ""
+              echo "API health check passed."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "API health check failed."
+          exit 1

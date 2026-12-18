@@ -1,0 +1,255 @@
+from datetime import UTC, datetime
+from typing import Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Header, HTTPException, Request
+from pydantic import ValidationError
+from repohive_contracts import (
+    WEBHOOK_MODELS,
+    InstallationPayload,
+    InstallationRepositoriesPayload,
+    IssueCommentPayload,
+    IssuesPayload,
+    PullRequestPayload,
+    PullRequestReviewPayload,
+    PushPayload,
+    RepoPolicy,
+)
+from repohive_contracts.core import Contract
+from repohive_db import AgentRun, GithubInstallation, Repository, WebhookDelivery
+from repohive_github import GitHubBaseReader, verify_signature
+from repohive_policy import authorize_trigger
+from repohive_policy.loader import commit_sha
+from sqlalchemy import update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+from .runs import dispatch, queue_run
+from .runtime import scoped
+
+router = APIRouter()
+
+
+async def sync_installation(s, event):
+    tid = s.info["tenant_id"]
+    info = event.installation
+    install = await s.scalar(
+        scoped(s, GithubInstallation).where(GithubInstallation.github_id == info.id)
+    )
+    if install is None:
+        install = GithubInstallation(tenant_id=tid, github_id=info.id)
+        s.add(install)
+    install.account_login, install.permissions = info.account.login, info.permissions
+    if event.action in {"deleted", "suspend"}:
+        install.suspended_at = datetime.now(UTC)
+    elif event.action in {"created", "unsuspend"}:
+        install.suspended_at = None
+    await s.flush()
+    removed = []
+    if isinstance(event, InstallationRepositoriesPayload):
+        added = event.repositories_added
+        removed = [repo.id for repo in event.repositories_removed]
+    else:
+        added = event.repositories
+    if removed or event.action == "deleted":
+        stmt = update(Repository).where(
+            Repository.tenant_id == tid, Repository.installation_id == install.id
+        )
+        if removed:
+            stmt = stmt.where(Repository.github_id.in_(removed))
+        await s.execute(stmt.values(enabled=False))
+    for item in added:
+        repo = await s.scalar(scoped(s, Repository).where(Repository.github_id == item.id))
+        if repo is None:
+            repo = Repository(tenant_id=tid, github_id=item.id, default_branch="main")
+            s.add(repo)
+        if repo.installation_id != install.id:
+            repo.enabled = False
+        repo.installation_id, repo.full_name, repo.is_private = (
+            install.id,
+            item.full_name,
+            item.private,
+        )
+
+
+async def trigger(s, request, event_name, event, delivery):
+    repo = await s.scalar(scoped(s, Repository).where(Repository.github_id == event.repository.id))
+    if not repo or not repo.enabled:
+        return None
+    install = await s.scalar(
+        scoped(s, GithubInstallation).where(GithubInstallation.id == repo.installation_id)
+    )
+    if install.github_id != event.installation.id or install.suspended_at:
+        raise HTTPException(403, "Installation unavailable")
+    access = request.app.state.access(install, repo)
+    subject = getattr(event, "pull_request", None) or getattr(event, "issue", None)
+    kind, value = "event", event_name
+    pr = None
+    if isinstance(event, IssueCommentPayload):
+        if event.action != "created" or not (event.comment.body or "").strip().startswith("/"):
+            return None
+        kind, value = "command", event.comment.body.strip()
+        if event.issue.pull_request is not None:
+            pr = await access.get(f"/pulls/{event.issue.number}", pull_requests="read")
+    elif isinstance(event, PushPayload):
+        if event.deleted or not event.ref.startswith("refs/heads/"):
+            return None
+        head = event.ref.removeprefix("refs/heads/")
+        pulls = await access.get(
+            "/pulls",
+            params={"state": "open", "head": f"{repo.full_name.split('/')[0]}:{head}"},
+            pull_requests="read",
+        )
+        pr = next(
+            (p for p in pulls if p["head"]["sha"] == event.after and p["head"]["ref"] == head), None
+        )
+        if pr is None:
+            return None
+    elif event.action == "labeled" and getattr(event, "label", None):
+        kind, value = "label", event.label.name
+    elif isinstance(event, PullRequestReviewPayload):
+        if event.action != "submitted" or event.review.commit_id != event.pull_request.head.sha:
+            return None
+    elif isinstance(event, PullRequestPayload):
+        if (
+            event.action not in {"opened", "reopened", "synchronize", "ready_for_review"}
+            or event.pull_request.draft
+        ):
+            return None
+    elif isinstance(event, IssuesPayload) and event.action not in {"opened", "reopened"}:
+        return None
+    if isinstance(event, PullRequestPayload):
+        pr = event.pull_request.model_dump()
+    fork = event.repository.fork
+    head_sha = None
+    base_branch = event.repository.default_branch
+    if pr:
+        if (pr["base"].get("repo") or {}).get("id") != repo.github_id:
+            raise HTTPException(403, "Unexpected PR base")
+        fork |= (pr["head"].get("repo") or {}).get("id") != repo.github_id
+        reader = GitHubBaseReader(access, pr["base"]["sha"])
+        base_branch, head_sha = pr["base"]["ref"], commit_sha(pr["head"]["sha"])
+    else:
+        reader = await GitHubBaseReader.resolve(access)
+    policy = RepoPolicy.model_validate_json(await reader.read(".agents/policy.json") or "{}")
+    sender = event.sender
+    author = getattr(event, "comment", None) or getattr(event, "review", None) or subject
+    association = (
+        author.author_association if author and author.user.id == sender.id else "COLLABORATOR"
+    )
+    agent = authorize_trigger(
+        policy,
+        kind=kind,
+        value=value,
+        login=sender.login,
+        association=association,
+        live_permission=await access.permission(sender.login),
+        bot=sender.type != "User",
+        fork=fork,
+    )
+    if agent in {"review", "rebase"} and not pr:
+        return None
+    # Signed repository metadata supersedes the installation's abbreviated repository list.
+    repo.is_private, repo.default_branch = event.repository.private, event.repository.default_branch
+    if pr is not None:
+        number, title, body = pr["number"], pr.get("title"), pr.get("body")
+    elif isinstance(event, IssuesPayload):
+        number, title, body = event.issue.number, event.issue.title, event.issue.body
+    else:
+        return None
+    context = dict(
+        actor=sender.login,
+        number=number,
+        head_sha=head_sha,
+        base_branch=base_branch,
+        request="\n".join(filter(None, [title, body, value if kind == "command" else None])),
+    )
+    return await queue_run(request, s, repo, agent, kind, reader.base_sha, context, delivery)
+
+
+class DeliveryResult(Contract):
+    status: Literal["queued", "duplicate", "synced", "ignored"]
+    run_id: UUID | None = None
+
+
+@router.post(
+    "/webhooks/github",
+    response_model=DeliveryResult,
+    response_model_exclude_none=True,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "description": "GitHub event payload identified by X-GitHub-Event.",
+                    }
+                }
+            },
+        }
+    },
+)
+async def github(
+    request: Request,
+    x_hub_signature_256: str | None = Header(None),
+    x_github_delivery: str | None = Header(None),
+    x_github_event: str | None = Header(None),
+):
+    body = await request.body()
+    settings = request.app.state.settings
+    if not verify_signature(
+        settings.github_webhook_secret.get_secret_value().encode(), body, x_hub_signature_256
+    ):
+        raise HTTPException(401, "Invalid GitHub signature")
+    if not x_github_delivery or not x_github_event:
+        raise HTTPException(400, "Missing delivery or event header")
+    run_id = None
+    rejection = None
+    tid = settings.default_tenant_id
+    async with request.app.state.db.tenant_session(tid) as s:
+        insert = pg_insert if s.get_bind().dialect.name == "postgresql" else sqlite_insert
+        delivery_id = await s.scalar(
+            insert(WebhookDelivery)
+            .values(id=uuid4(), tenant_id=tid, delivery_id=x_github_delivery, event=x_github_event)
+            .on_conflict_do_nothing(index_elements=["delivery_id"])
+            .returning(WebhookDelivery.id)
+        )
+        if delivery_id is None:
+            run_id = await s.scalar(
+                scoped(s, AgentRun)
+                .join(WebhookDelivery, AgentRun.delivery_id == WebhookDelivery.id)
+                .where(WebhookDelivery.delivery_id == x_github_delivery)
+                .with_only_columns(AgentRun.id)
+            )
+            response = {"status": "duplicate"}
+        elif model := WEBHOOK_MODELS.get(x_github_event):
+            try:
+                event = model.model_validate_json(body)
+            except ValidationError as exc:
+                raise HTTPException(422, "Invalid event payload") from exc
+            if isinstance(event, (InstallationPayload, InstallationRepositoriesPayload)):
+                await sync_installation(s, event)
+                response = {"status": "synced"}
+            else:
+                delivery = await s.get(WebhookDelivery, delivery_id)
+                try:
+                    run = await trigger(s, request, x_github_event, event, delivery)
+                except PermissionError as exc:
+                    rejection = HTTPException(403, str(exc))
+                except HTTPException as exc:
+                    if exc.status_code != 403:
+                        raise
+                    rejection = exc
+                else:
+                    run_id = run.id if run else None
+                response = (
+                    {"status": "queued", "run_id": run_id} if run_id else {"status": "ignored"}
+                )
+        else:
+            response = {"status": "ignored"}
+    if rejection:
+        raise rejection
+    if run_id and not await dispatch(request, run_id):
+        raise HTTPException(503, "Workflow dispatch pending")
+    return response

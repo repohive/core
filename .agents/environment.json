@@ -1,0 +1,16 @@
+{
+  "baseImage": "repohive/sandbox:latest",
+  "setupCommands": [
+    "uv sync --all-packages --dev"
+  ],
+  "envAllowlist": [
+    "CI",
+    "PYTHONUNBUFFERED"
+  ],
+  "networkAllowlist": [
+    "pypi.org",
+    "files.pythonhosted.org",
+    "registry.npmjs.org"
+  ],
+  "timeoutSeconds": 900
+}

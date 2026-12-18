@@ -1,0 +1,16 @@
+[project]
+name = "repohive-db"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["sqlalchemy[asyncio]>=2.0.36,<2.1", "asyncpg>=0.30", "alembic>=1.14", "repohive-contracts"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/repohive_db"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"migrations" = "repohive_db/migrations"
+"alembic.ini" = "repohive_db/alembic.ini"

@@ -1,0 +1,124 @@
+# Production full-stack Compose template for RepoHive (arm64 & amd64 compatible).
+# Designed for a single Linux host (e.g. Oracle Cloud VM.Standard.A1.Flex) behind Caddy HTTPS.
+# Assumes sibling checkouts of ../site, ../platform, and ../docs alongside this core repo.
+#
+# Usage:
+#   docker compose -f docker-compose.prod.yml up -d --build
+#   docker compose -f docker-compose.prod.yml up -d --scale worker=3
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-repohive}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-repohive}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-repohive} -d ${POSTGRES_DB:-repohive}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  temporal:
+    image: temporalio/auto-setup:1.25.2
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-repohive}
+      POSTGRES_PWD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_SEEDS: postgres
+
+  api:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://repohive:${POSTGRES_PASSWORD}@postgres:5432/repohive}
+      TEMPORAL_HOST: ${TEMPORAL_HOST:-temporal:7233}
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-repohive}
+      SELF_HOSTED: ${SELF_HOSTED:-true}
+      DASHBOARD_URL: ${DASHBOARD_URL:-https://platform.repohive.stashdev.com}
+      CORS_ORIGINS: ${CORS_ORIGINS:-["https://repohive.stashdev.com","https://platform.repohive.stashdev.com","https://docs.repohive.stashdev.com"]}
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  worker:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://repohive:${POSTGRES_PASSWORD}@postgres:5432/repohive}
+      TEMPORAL_HOST: ${TEMPORAL_HOST:-temporal:7233}
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-repohive}
+      SANDBOX_DRIVER: ${SANDBOX_DRIVER:-docker}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  site:
+    build:
+      context: ../site
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_PLATFORM_URL: https://platform.repohive.stashdev.com
+        NEXT_PUBLIC_DOCS_URL: https://docs.repohive.stashdev.com
+        NEXT_PUBLIC_API_URL: https://platform.repohive.stashdev.com/api/v1/public/contact
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3100:3000"
+
+  platform:
+    build:
+      context: ../platform
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ""
+        NEXT_PUBLIC_SITE_URL: https://repohive.stashdev.com
+        NEXT_PUBLIC_DOCS_URL: https://docs.repohive.stashdev.com
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      API_INTERNAL_URL: http://api:8000
+    ports:
+      - "127.0.0.1:3101:3000"
+
+  docs:
+    build:
+      context: ../docs
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_SITE_URL: https://repohive.stashdev.com
+        NEXT_PUBLIC_PLATFORM_URL: https://platform.repohive.stashdev.com
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3102:3000"
+
+volumes:
+  postgres_data:

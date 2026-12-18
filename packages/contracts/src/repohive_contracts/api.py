@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Literal
+from uuid import UUID
+
+from .core import AgentName, Contract, Mode, Plan, RunStatus
+
+type FeatureStage = Literal["ga", "beta_opt_in", "allowlist_tenants", "alpha"]
+type FeatureCategory = Literal["agents", "ops", "governance"]
+
+
+class TenantDTO(Contract):
+    id: UUID
+    slug: str
+    mode: Mode
+    plan: Plan
+    stripe_customer_id: str | None = None
+    stripe_subscription_id: str | None = None
+    created_at: datetime
+
+
+class InstallationDTO(Contract):
+    id: UUID
+    tenant_id: UUID
+    github_id: int
+    account_login: str
+    permissions: dict[str, Any]
+    suspended_at: datetime | None = None
+
+
+class RepositoryDTO(Contract):
+    id: UUID
+    tenant_id: UUID
+    installation_id: UUID
+    github_id: int
+    full_name: str
+    default_branch: str
+    is_private: bool
+    enabled: bool
+    paused: bool = False
+    paused_reason: str | None = None
+
+
+class AgentRunDTO(Contract):
+    id: UUID
+    tenant_id: UUID
+    repo_id: UUID
+    task_id: UUID | None
+    workflow_id: str
+    agent: AgentName
+    trigger: str
+    base_sha: str
+    status: RunStatus
+    report: dict[str, Any] | None
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
+class RunStepDTO(Contract):
+    id: UUID
+    tenant_id: UUID
+    run_id: UUID
+    seq: int
+    kind: str
+    input: dict[str, Any]
+    output: dict[str, Any] | None
+    cost_tokens: int
+
+
+class PlanItemDTO(Contract):
+    id: UUID
+    tenant_id: UUID
+    board_id: UUID
+    position: int
+    title: str
+    file_scope: list[str]
+    depends_on: list[str]
+    status: str
+
+
+class UsageSummary(Contract):
+    sandbox_seconds: Decimal
+    tokens_in: int
+    tokens_out: int
+    cost_usd: Decimal
+
+
+class BillingCheckout(Contract):
+    url: str | None
+    session_id: str | None = None
+    self_hosted: bool = False
+
+
+class UserDTO(Contract):
+    id: UUID
+    email: str
+    name: str
+    github_login: str | None = None
+    avatar_url: str | None = None
+    created_at: datetime
+
+
+class SetupStepDTO(Contract):
+    key: str
+    label: str
+    done: bool
+    detail: str
+
+
+class SetupStatusDTO(Contract):
+    github_connected: bool
+    github_app_slug: str | None = None
+    llm_configured: bool
+    llm_mode: str
+    repos_total: int
+    repos_activated: int
+    self_dogfood_active: bool
+    self_dogfood_repo: str | None = None
+    completed: bool
+    steps: list[SetupStepDTO]
+
+
+class AuthResponseDTO(Contract):
+    user: UserDTO
+    tenant: TenantDTO
+    role: str
+    access_token: str | None = None
+    onboarding: SetupStatusDTO
+
+
+class WorkspaceSettingsDTO(Contract):
+    tenant_id: UUID
+    github_app_id: str | None = None
+    github_app_slug: str | None = None
+    github_private_key_configured: bool = False
+    github_private_key_hint: str | None = None
+    github_webhook_secret_configured: bool = False
+    github_webhook_secret_hint: str | None = None
+    llm_mode: str = "byok"
+    default_model: str = "openai/gpt-4o-mini"
+    fallback_models: list[str] = []
+    openai_configured: bool = False
+    openai_key_hint: str | None = None
+    anthropic_configured: bool = False
+    anthropic_key_hint: str | None = None
+    openrouter_configured: bool = False
+    openrouter_key_hint: str | None = None
+    sandbox_driver: str = "docker"
+    max_concurrency: int = 4
+    self_dogfood_repo: str | None = None
+    global_kill_switch: bool = False
+    kill_switch_reason: str | None = None
+    killed_at: datetime | None = None
+    default_require_approval: bool = False
+    updated_at: datetime | None = None
+
+
+class GeneratedFileDTO(Contract):
+    path: str
+    content: str
+
+
+class DeployBotsResponseDTO(Contract):
+    repo_id: UUID
+    full_name: str
+    dry_run: bool
+    status: str
+    pr_url: str | None = None
+    branch: str
+    self_dogfood: bool
+    policy: dict[str, Any]
+    environment: dict[str, Any]
+    files: list[GeneratedFileDTO]
+    message: str
+
+
+class ContactResponseDTO(Contract):
+    id: UUID
+    status: str
+    created_at: datetime
+
+
+class ResolvedFeatureDTO(Contract):
+    key: str
+    name: str
+    description: str
+    category: FeatureCategory
+    stage: FeatureStage
+    min_plan: Plan
+    required_plan: Plan
+    allowed: bool
+    source: str
+    beta_eligible: bool = False
+    beta_enabled: bool = False
+    limit_value: int | None = None
+    upgrade_url: str = "/dashboard/billing"
+
+
+class EntitlementsResponseDTO(Contract):
+    tenant_id: UUID
+    plan: Plan
+    self_hosted: bool
+    dev_plan_switch_enabled: bool
+    limits: dict[str, int]
+    features: dict[str, ResolvedFeatureDTO]
+    feature_list: list[ResolvedFeatureDTO]
+    usage: dict[str, Any]
+
+
+class AuditLogDTO(Contract):
+    id: UUID
+    tenant_id: UUID
+    actor_user_id: UUID | None = None
+    actor_email: str
+    action: str
+    resource_type: str
+    resource_id: str | None = None
+    summary: str
+    metadata_json: dict[str, Any]
+    created_at: datetime
+
+
+class LogEntryDTO(Contract):
+    id: str
+    timestamp: datetime
+    level: Literal["INFO", "WARN", "ERROR"]
+    source: Literal["run", "sandbox", "step", "control"]
+    run_id: UUID | None = None
+    repo_id: UUID | None = None
+    repo_full_name: str | None = None
+    agent: str | None = None
+    status: str | None = None
+    step_seq: int | None = None
+    kind: str
+    message: str
+    cost_tokens: int = 0
+    metadata: dict[str, Any] = {}
+
+
+class WebhookDeliveryDTO(Contract):
+    id: UUID
+    tenant_id: UUID
+    delivery_id: str
+    event: str
+    repo_full_name: str | None = None
+    status: str = "processed"
+    payload_json: dict[str, Any] | None = None
+    replayed_count: int = 0
+    received_at: datetime
+
+
+class WriteActionReceiptDTO(Contract):
+    id: UUID
+    tenant_id: UUID
+    run_id: UUID | None = None
+    repo_id: UUID
+    repo_full_name: str
+    action_type: Literal["pr_opened", "pr_merged", "commit_pushed", "policy_updated"]
+    pr_number: int | None = None
+    branch_name: str | None = None
+    base_sha: str | None = None
+    head_sha: str | None = None
+    merge_commit_sha: str | None = None
+    status: Literal["active", "rolled_back"]
+    rolled_back_at: datetime | None = None
+    rollback_pr_url: str | None = None
+    rollback_reason: str | None = None
+    created_at: datetime
+
+
+class PolicySnapshotDTO(Contract):
+    id: UUID
+    tenant_id: UUID
+    repo_id: UUID
+    version: int
+    policy_json: dict[str, Any]
+    created_by_email: str
+    note: str | None = None
+    created_at: datetime
+
+
+class KillSwitchStateDTO(Contract):
+    active: bool
+    reason: str | None = None
+    killed_at: datetime | None = None
+    default_require_approval: bool = False
+
+
+class ApprovalItemDTO(Contract):
+    run_id: UUID
+    repo_id: UUID
+    repo_full_name: str
+    agent: AgentName
+    trigger: str
+    status: RunStatus
+    base_sha: str
+    summary: str
+    diff_summary: str
+    verify_passed: bool
+    checks: list[str]
+    created_at: datetime
+    decision: Literal["pending", "approved", "rejected"]

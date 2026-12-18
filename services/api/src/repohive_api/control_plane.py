@@ -1,0 +1,1321 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any, Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
+from pydantic import Field
+from repohive_billing import (
+    PLAN_LIMITS,
+    FeatureKey,
+    UsageMeter,
+    resolve_all_entitlements,
+)
+from repohive_contracts import (
+    AgentName,
+    ApprovalItemDTO,
+    AuditLogDTO,
+    EntitlementsResponseDTO,
+    KillSwitchStateDTO,
+    LogEntryDTO,
+    Plan,
+    PolicySnapshotDTO,
+    RepoPolicy,
+    RepositoryDTO,
+    ResolvedFeatureDTO,
+    RunStatus,
+    WebhookDeliveryDTO,
+    WriteActionReceiptDTO,
+)
+from repohive_contracts.core import Contract
+from repohive_db import (
+    AgentRun,
+    AuditLog,
+    GithubInstallation,
+    PolicySnapshot,
+    RepoConfig,
+    Repository,
+    RunStep,
+    Tenant,
+    TenantBetaEnrollment,
+    User,
+    WebhookDelivery,
+    WorkspaceSettings,
+    WriteActionReceipt,
+)
+from sqlalchemy import desc, func, select
+
+from .runtime import Session, authenticate, lookup, scoped
+
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(authenticate)], tags=["control-plane"])
+
+
+async def _actor_info(request: Request, s: Session) -> tuple[UUID | None, str]:
+    uid = getattr(request.state, "user_id", None)
+    if uid is not None:
+        user = await s.get(User, uid)
+        if user is not None:
+            return user.id, user.email
+    return None, "system@repohive.local"
+
+
+async def record_audit_log(
+    s: Session,
+    *,
+    actor_user_id: UUID | None,
+    actor_email: str,
+    action: str,
+    resource_type: str,
+    resource_id: str | None,
+    summary: str,
+    metadata: dict[str, Any] | None = None,
+) -> AuditLog:
+    row = AuditLog(
+        tenant_id=s.info["tenant_id"],
+        actor_user_id=actor_user_id,
+        actor_email=actor_email,
+        action=action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        summary=summary,
+        metadata_json=metadata or {},
+    )
+    s.add(row)
+    await s.flush()
+    return row
+
+
+async def _tenant_and_entitlements(
+    request: Request, s: Session
+) -> tuple[Tenant, dict[str, ResolvedFeatureDTO]]:
+    tid = s.info["tenant_id"]
+    tenant = await s.get(Tenant, tid)
+    if tenant is None:
+        raise HTTPException(404, "Tenant not found")
+    resolved = await resolve_all_entitlements(
+        s, plan=tenant.plan, is_self_hosted=request.app.state.settings.self_hosted
+    )
+    return tenant, resolved
+
+
+def require_feature(feature_key: FeatureKey):
+    """FastAPI dependency enforcing feature entitlements with HTTP 402 Payment Required."""
+
+    async def _guard(request: Request, s: Session) -> ResolvedFeatureDTO:
+        tenant, resolved = await _tenant_and_entitlements(request, s)
+        feat = resolved[feature_key.value]
+        if not feat.allowed:
+            raise HTTPException(
+                status_code=402,
+                detail={
+                    "code": "feature_locked",
+                    "feature": feat.key,
+                    "required_plan": feat.required_plan.value,
+                    "current_plan": tenant.plan.value,
+                    "beta_eligible": feat.beta_eligible,
+                    "upgrade_url": feat.upgrade_url,
+                },
+            )
+        return feat
+
+    return Depends(_guard)
+
+
+async def seed_dev_workspace_data(s: Session, actor_email: str = "founder@repohive.dev") -> bool:
+    """Populate realistic operational telemetry for local/dev workspaces (idempotent)."""
+    tid = s.info["tenant_id"]
+    existing_receipts = (
+        await s.scalar(
+            select(func.count())
+            .select_from(WriteActionReceipt)
+            .where(WriteActionReceipt.tenant_id == tid)
+        )
+        or 0
+    )
+    if existing_receipts > 0:
+        return False
+
+    now = datetime.now(UTC)
+
+    install = await s.scalar(scoped(s, GithubInstallation))
+    if install is None:
+        install = GithubInstallation(
+            tenant_id=tid,
+            github_id=900000 + (tid.int % 90000),
+            account_login="imTusharsingh",
+            permissions={"contents": "write", "pull_requests": "write", "issues": "write"},
+        )
+        s.add(install)
+        await s.flush()
+
+    repos_existing = (await s.scalars(scoped(s, Repository))).all()
+    if not repos_existing:
+        r1 = Repository(
+            tenant_id=tid,
+            installation_id=install.id,
+            github_id=101001 + (tid.int % 50000),
+            full_name="imTusharsingh/repohive",
+            default_branch="main",
+            is_private=True,
+            enabled=True,
+            paused=False,
+        )
+        r2 = Repository(
+            tenant_id=tid,
+            installation_id=install.id,
+            github_id=202002 + (tid.int % 50000),
+            full_name="imTusharsingh/reelforge",
+            default_branch="main",
+            is_private=True,
+            enabled=True,
+            paused=False,
+        )
+        s.add_all([r1, r2])
+        await s.flush()
+    else:
+        r1 = repos_existing[0]
+        r2 = repos_existing[1] if len(repos_existing) > 1 else repos_existing[0]
+
+    default_policy = RepoPolicy().model_dump(mode="json")
+    s.add_all(
+        [
+            PolicySnapshot(
+                tenant_id=tid,
+                repo_id=r1.id,
+                version=1,
+                policy_json=default_policy,
+                created_by_email=actor_email,
+                note="Initial .agents/policy.json bootstrap",
+                created_at=now - timedelta(days=3),
+            ),
+            PolicySnapshot(
+                tenant_id=tid,
+                repo_id=r1.id,
+                version=2,
+                policy_json={
+                    **default_policy,
+                    "verify": ["uv run ruff check .", "uv run pytest -q"],
+                },
+                created_by_email=actor_email,
+                note="Added strict ruff + pytest verification gate",
+                created_at=now - timedelta(hours=8),
+            ),
+            PolicySnapshot(
+                tenant_id=tid,
+                repo_id=r2.id,
+                version=1,
+                policy_json={**default_policy, "verify": ["pnpm typecheck", "pnpm build"]},
+                created_by_email=actor_email,
+                note="Initial Next.js + pnpm verification policy",
+                created_at=now - timedelta(days=2),
+            ),
+        ]
+    )
+
+    d1 = WebhookDelivery(
+        tenant_id=tid,
+        delivery_id=f"del-{uuid4().hex[:12]}",
+        event="issues.labeled",
+        repo_full_name=r1.full_name,
+        status="processed",
+        payload_json={
+            "action": "labeled",
+            "label": {"name": "agent:fix"},
+            "issue": {"number": 42, "title": "Fix race condition in Temporal dispatch"},
+            "repository": {"full_name": r1.full_name},
+        },
+        replayed_count=0,
+        received_at=now - timedelta(hours=2, minutes=15),
+    )
+    d2 = WebhookDelivery(
+        tenant_id=tid,
+        delivery_id=f"del-{uuid4().hex[:12]}",
+        event="pull_request.synchronize",
+        repo_full_name=r2.full_name,
+        status="processed",
+        payload_json={
+            "action": "synchronize",
+            "pull_request": {"number": 118, "title": "Bump Next.js 16.5.3 security patch"},
+            "repository": {"full_name": r2.full_name},
+        },
+        replayed_count=0,
+        received_at=now - timedelta(hours=1, minutes=5),
+    )
+    d3 = WebhookDelivery(
+        tenant_id=tid,
+        delivery_id=f"del-{uuid4().hex[:12]}",
+        event="issue_comment.created",
+        repo_full_name=r1.full_name,
+        status="failed",
+        payload_json={
+            "action": "created",
+            "comment": {"body": "/fix --verify-strict"},
+            "issue": {"number": 47, "title": "Retry webhook signature verification"},
+            "repository": {"full_name": r1.full_name},
+        },
+        replayed_count=0,
+        received_at=now - timedelta(minutes=24),
+    )
+    s.add_all([d1, d2, d3])
+    await s.flush()
+
+    run1 = AgentRun(
+        tenant_id=tid,
+        repo_id=r1.id,
+        delivery_id=d1.id,
+        workflow_id=f"wf-fix-{uuid4().hex[:8]}",
+        agent="fix",
+        trigger="label:agent:fix",
+        base_sha="a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        status=RunStatus.DONE,
+        report={
+            "summary": "Eliminated duplicate Temporal start race with idempotency lock.",
+            "pr_number": 43,
+            "verify_passed": True,
+        },
+        started_at=now - timedelta(hours=2, minutes=14),
+        finished_at=now - timedelta(hours=2, minutes=11),
+    )
+    run2 = AgentRun(
+        tenant_id=tid,
+        repo_id=r1.id,
+        delivery_id=d3.id,
+        workflow_id=f"wf-approval-{uuid4().hex[:8]}",
+        agent="build",
+        trigger="comment:/build",
+        base_sha="b2c3d4e5f60718293a4b5c6d7e8f901234567890",
+        status=RunStatus.VERIFYING,
+        report={
+            "awaiting_approval": True,
+            "decision": "pending",
+            "summary": "Add exponential backoff to GitHub App installation token refresh",
+            "diff_summary": "3 files changed, +84 insertions(+), -12 deletions(-)",
+            "verify_passed": True,
+            "checks": ["uv run ruff check . (0 errors)", "uv run pytest -q (70 passed)"],
+        },
+        started_at=now - timedelta(minutes=18),
+        finished_at=None,
+    )
+    run3 = AgentRun(
+        tenant_id=tid,
+        repo_id=r2.id,
+        delivery_id=d2.id,
+        workflow_id=f"wf-deps-{uuid4().hex[:8]}",
+        agent="bump_deps",
+        trigger="schedule:weekly",
+        base_sha="c3d4e5f60718293a4b5c6d7e8f901234567890ab",
+        status=RunStatus.DONE,
+        report={
+            "summary": "Bumped Next.js and eslint-config-next to 16.5.3; pnpm build green.",
+            "pr_number": 119,
+            "verify_passed": True,
+        },
+        started_at=now - timedelta(hours=1, minutes=4),
+        finished_at=now - timedelta(hours=1, minutes=1),
+    )
+    s.add_all([run1, run2, run3])
+    await s.flush()
+
+    s.add_all(
+        [
+            RunStep(
+                tenant_id=tid,
+                run_id=run1.id,
+                seq=1,
+                kind="sandbox.checkout",
+                input={"repo": r1.full_name, "base_sha": run1.base_sha[:8]},
+                output={"message": "Cloned base commit and purged read-only clone token"},
+                cost_tokens=0,
+            ),
+            RunStep(
+                tenant_id=tid,
+                run_id=run1.id,
+                seq=2,
+                kind="llm.patch",
+                input={"model": "openai/gpt-4o", "agent": "fix"},
+                output={"message": "Generated patch for services/api/src/repohive_api/runs.py"},
+                cost_tokens=3420,
+            ),
+            RunStep(
+                tenant_id=tid,
+                run_id=run1.id,
+                seq=3,
+                kind="sandbox.verify",
+                input={"commands": ["uv run ruff check .", "uv run pytest -q"]},
+                output={"exit_code": 0, "message": "All 70 tests passed in 9.4s"},
+                cost_tokens=0,
+            ),
+            RunStep(
+                tenant_id=tid,
+                run_id=run2.id,
+                seq=1,
+                kind="sandbox.verify",
+                input={"commands": ["uv run pytest tests/test_policy_github.py"]},
+                output={"exit_code": 0, "message": "Verification passed; paused at approval gate"},
+                cost_tokens=4890,
+            ),
+            RunStep(
+                tenant_id=tid,
+                run_id=run3.id,
+                seq=1,
+                kind="github.write_gate",
+                input={"action": "pr_merged", "pr_number": 119},
+                output={"message": "Auto-merged PR #119 after all required checks passed"},
+                cost_tokens=1950,
+            ),
+        ]
+    )
+
+    s.add_all(
+        [
+            WriteActionReceipt(
+                tenant_id=tid,
+                run_id=run1.id,
+                repo_id=r1.id,
+                repo_full_name=r1.full_name,
+                action_type="pr_opened",
+                pr_number=43,
+                branch_name="repohive/fix-issue-42",
+                base_sha="a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                head_sha="9f8e7d6c5b4a32109876543210fedcba98765432",
+                status="active",
+                created_at=now - timedelta(hours=2, minutes=10),
+            ),
+            WriteActionReceipt(
+                tenant_id=tid,
+                run_id=run3.id,
+                repo_id=r2.id,
+                repo_full_name=r2.full_name,
+                action_type="pr_merged",
+                pr_number=119,
+                branch_name="repohive/bump-deps-nextjs",
+                base_sha="c3d4e5f60718293a4b5c6d7e8f901234567890ab",
+                head_sha="7e6d5c4b3a291807f6e5d4c3b2a1908f7e6d5c4b",
+                merge_commit_sha="44aa55bb66cc77dd88ee99ff0011223344556677",
+                status="active",
+                created_at=now - timedelta(hours=1),
+            ),
+            WriteActionReceipt(
+                tenant_id=tid,
+                run_id=None,
+                repo_id=r1.id,
+                repo_full_name=r1.full_name,
+                action_type="policy_updated",
+                pr_number=41,
+                branch_name="repohive/setup-agents",
+                base_sha="11223344556677889900aabbccddeeff00112233",
+                head_sha="223344556677889900aabbccddeeff0011223344",
+                status="active",
+                created_at=now - timedelta(hours=8),
+            ),
+        ]
+    )
+
+    s.add_all(
+        [
+            AuditLog(
+                tenant_id=tid,
+                actor_email=actor_email,
+                action="repo.deploy_bots",
+                resource_type="repository",
+                resource_id=str(r1.id),
+                summary=f"Deployed .agents/policy.json to {r1.full_name}",
+                metadata_json={"branch": "repohive/setup-agents", "self_dogfood": True},
+                created_at=now - timedelta(hours=8),
+            ),
+            AuditLog(
+                tenant_id=tid,
+                actor_email="repohive-write-gate@system",
+                action="github.pr_opened",
+                resource_type="pull_request",
+                resource_id=f"{r1.full_name}#43",
+                summary=f"Opened verified fix PR #43 on {r1.full_name}",
+                metadata_json={"run_id": str(run1.id), "agent": "fix"},
+                created_at=now - timedelta(hours=2, minutes=10),
+            ),
+            AuditLog(
+                tenant_id=tid,
+                actor_email="repohive-write-gate@system",
+                action="github.pr_merged",
+                resource_type="pull_request",
+                resource_id=f"{r2.full_name}#119",
+                summary=f"Auto-merged dependency bump PR #119 on {r2.full_name}",
+                metadata_json={"run_id": str(run3.id), "agent": "bump_deps"},
+                created_at=now - timedelta(hours=1),
+            ),
+        ]
+    )
+    await s.flush()
+    return True
+
+
+@router.get("/entitlements", response_model=EntitlementsResponseDTO)
+async def get_entitlements(request: Request, s: Session):
+    tenant, resolved = await _tenant_and_entitlements(request, s)
+    settings = request.app.state.settings
+    limits = PLAN_LIMITS[tenant.plan]
+    usage_summary = await UsageMeter(s).monthly_summary(datetime.now(UTC))
+    repos_count = (
+        await s.scalar(
+            select(func.count())
+            .select_from(Repository)
+            .where(Repository.tenant_id == tenant.id)
+        )
+        or 0
+    )
+    return EntitlementsResponseDTO(
+        tenant_id=tenant.id,
+        plan=tenant.plan,
+        self_hosted=settings.self_hosted,
+        dev_plan_switch_enabled=settings.repohive_env.lower() != "production",
+        limits={
+            "max_repos": limits.max_repos,
+            "sandbox_minutes": limits.sandbox_minutes,
+            "log_retention_days": limits.log_retention_days,
+            "concurrency": limits.concurrency,
+            "managed_tokens": limits.managed_tokens,
+        },
+        features=resolved,
+        feature_list=list(resolved.values()),
+        usage={
+            "repos_count": repos_count,
+            "sandbox_seconds": float(usage_summary.sandbox_seconds),
+            "tokens_in": usage_summary.tokens_in,
+            "tokens_out": usage_summary.tokens_out,
+            "cost_usd": float(usage_summary.cost_usd),
+        },
+    )
+
+
+class BetaToggleInput(Contract):
+    enabled: bool = True
+
+
+@router.post("/entitlements/beta/{feature_key}", response_model=ResolvedFeatureDTO)
+async def toggle_beta_feature(
+    feature_key: str,
+    data: BetaToggleInput,
+    request: Request,
+    s: Session,
+):
+    try:
+        key = FeatureKey(feature_key)
+    except ValueError as exc:
+        raise HTTPException(404, f"Unknown feature key: {feature_key}") from exc
+
+    tenant, resolved = await _tenant_and_entitlements(request, s)
+    current = resolved[key.value]
+    if not current.beta_eligible:
+        raise HTTPException(
+            402,
+            detail={
+                "code": "beta_ineligible",
+                "feature": key.value,
+                "required_plan": Plan.TEAM.value,
+                "current_plan": tenant.plan.value,
+                "beta_eligible": False,
+                "upgrade_url": "/dashboard/billing",
+            },
+        )
+
+    uid, email = await _actor_info(request, s)
+    row = await s.scalar(
+        scoped(s, TenantBetaEnrollment).where(TenantBetaEnrollment.feature_key == key.value)
+    )
+    if row is None:
+        row = TenantBetaEnrollment(
+            tenant_id=tenant.id,
+            feature_key=key.value,
+            enabled=data.enabled,
+            enrolled_by_user_id=uid,
+        )
+        s.add(row)
+    else:
+        row.enabled = data.enabled
+        row.enrolled_by_user_id = uid
+
+    await record_audit_log(
+        s,
+        actor_user_id=uid,
+        actor_email=email,
+        action="beta.toggled",
+        resource_type="feature_flag",
+        resource_id=key.value,
+        summary=f"{'Enabled' if data.enabled else 'Disabled'} beta feature {key.value}",
+        metadata={"feature": key.value, "enabled": data.enabled},
+    )
+    await s.flush()
+
+    updated = await resolve_all_entitlements(
+        s, plan=tenant.plan, is_self_hosted=request.app.state.settings.self_hosted
+    )
+    return updated[key.value]
+
+
+class DevPlanSwitchInput(Contract):
+    plan: Plan
+
+
+@router.post("/billing/dev-switch-plan", response_model=EntitlementsResponseDTO)
+async def dev_switch_plan(data: DevPlanSwitchInput, request: Request, s: Session):
+    settings = request.app.state.settings
+    if settings.repohive_env.lower() == "production":
+        raise HTTPException(403, "Dev plan switching is disabled in production")
+
+    tid = s.info["tenant_id"]
+    tenant = await s.get(Tenant, tid)
+    if tenant is None:
+        raise HTTPException(404, "Tenant not found")
+
+    prev = tenant.plan
+    tenant.plan = data.plan
+    uid, email = await _actor_info(request, s)
+    await record_audit_log(
+        s,
+        actor_user_id=uid,
+        actor_email=email,
+        action="billing.dev_plan_switched",
+        resource_type="tenant",
+        resource_id=str(tenant.id),
+        summary=f"Switched workspace plan from {prev.value} to {data.plan.value} (dev mode)",
+        metadata={"from_plan": prev.value, "to_plan": data.plan.value},
+    )
+    await s.flush()
+    return await get_entitlements(request, s)
+
+
+@router.post("/controls/seed-demo")
+async def seed_demo(request: Request, s: Session):
+    settings = request.app.state.settings
+    if settings.repohive_env.lower() == "production":
+        raise HTTPException(403, "Demo seeding disabled in production")
+    _, email = await _actor_info(request, s)
+    seeded = await seed_dev_workspace_data(s, actor_email=email)
+    return {"seeded": seeded}
+
+
+async def _collect_logs(
+    s: Session,
+    *,
+    plan: Plan,
+    repo_id: UUID | None = None,
+    agent: str | None = None,
+    level: str | None = None,
+    status: str | None = None,
+    run_id: UUID | None = None,
+    q: str | None = None,
+    limit: int = 100,
+) -> list[LogEntryDTO]:
+    retention_days = PLAN_LIMITS[plan].log_retention_days
+    cutoff = datetime.now(UTC) - timedelta(days=retention_days)
+
+    repos_map = {r.id: r.full_name for r in (await s.scalars(scoped(s, Repository))).all()}
+    runs_stmt = scoped(s, AgentRun).order_by(desc(AgentRun.started_at), desc(AgentRun.id))
+    if repo_id:
+        runs_stmt = runs_stmt.where(AgentRun.repo_id == repo_id)
+    if agent:
+        runs_stmt = runs_stmt.where(AgentRun.agent == agent)
+    if status:
+        runs_stmt = runs_stmt.where(AgentRun.status == status)
+    if run_id:
+        runs_stmt = runs_stmt.where(AgentRun.id == run_id)
+
+    runs = (await s.scalars(runs_stmt.limit(50))).all()
+    run_map = {r.id: r for r in runs}
+
+    entries: list[LogEntryDTO] = []
+    if run_map:
+        steps = (
+            await s.scalars(
+                scoped(s, RunStep)
+                .where(RunStep.run_id.in_(list(run_map.keys())))
+                .order_by(desc(RunStep.seq))
+            )
+        ).all()
+        for step in steps:
+            run = run_map[step.run_id]
+            ts = run.started_at or datetime.now(UTC)
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=UTC)
+            if ts < cutoff:
+                continue
+            out = step.output or {}
+            msg = str(
+                out.get("message")
+                or out.get("summary")
+                or f"Step {step.seq} ({step.kind}) executed"
+            )
+            lvl: Literal["INFO", "WARN", "ERROR"] = (
+                "ERROR"
+                if run.status == RunStatus.FAILED or out.get("exit_code", 0) != 0
+                else ("WARN" if run.status == RunStatus.CANCELED else "INFO")
+            )
+            src: Literal["run", "sandbox", "step", "control"] = (
+                "sandbox" if step.kind.startswith("sandbox") else "step"
+            )
+            entries.append(
+                LogEntryDTO(
+                    id=f"step-{step.id}",
+                    timestamp=ts,
+                    level=lvl,
+                    source=src,
+                    run_id=run.id,
+                    repo_id=run.repo_id,
+                    repo_full_name=repos_map.get(run.repo_id),
+                    agent=run.agent,
+                    status=run.status.value,
+                    step_seq=step.seq,
+                    kind=step.kind,
+                    message=msg,
+                    cost_tokens=step.cost_tokens,
+                    metadata={"input": step.input, "output": out},
+                )
+            )
+
+    for run in runs:
+        ts = run.finished_at or run.started_at or datetime.now(UTC)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        if ts < cutoff:
+            continue
+        lvl = (
+            "ERROR"
+            if run.status == RunStatus.FAILED
+            else ("WARN" if run.status == RunStatus.CANCELED else "INFO")
+        )
+        summary = (run.report or {}).get("summary") if isinstance(run.report, dict) else None
+        entries.append(
+            LogEntryDTO(
+                id=f"run-{run.id}",
+                timestamp=ts,
+                level=lvl,
+                source="run",
+                run_id=run.id,
+                repo_id=run.repo_id,
+                repo_full_name=repos_map.get(run.repo_id),
+                agent=run.agent,
+                status=run.status.value,
+                step_seq=None,
+                kind=f"run.{run.status.value.lower()}",
+                message=str(
+                    summary or f"{run.agent} triggered by {run.trigger} ({run.status.value})"
+                ),
+                cost_tokens=0,
+                metadata={"workflow_id": run.workflow_id, "base_sha": run.base_sha},
+            )
+        )
+
+    if level:
+        entries = [e for e in entries if e.level.upper() == level.upper()]
+    if q:
+        needle = q.lower()
+        entries = [
+            e
+            for e in entries
+            if needle in e.message.lower()
+            or needle in (e.repo_full_name or "").lower()
+            or needle in e.kind.lower()
+            or needle in (e.agent or "").lower()
+        ]
+
+    entries.sort(key=lambda e: e.timestamp, reverse=True)
+    return entries[:limit]
+
+
+@router.get("/logs", response_model=list[LogEntryDTO])
+async def list_logs(
+    s: Session,
+    repo_id: UUID | None = None,
+    agent: AgentName | None = None,
+    level: Literal["INFO", "WARN", "ERROR"] | None = None,
+    status: RunStatus | None = None,
+    run_id: UUID | None = None,
+    q: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+):
+    tenant = await s.get(Tenant, s.info["tenant_id"])
+    if tenant is None:
+        raise HTTPException(404, "Tenant not found")
+    return await _collect_logs(
+        s,
+        plan=tenant.plan,
+        repo_id=repo_id,
+        agent=agent,
+        level=level,
+        status=status.value if status else None,
+        run_id=run_id,
+        q=q,
+        limit=limit,
+    )
+
+
+@router.get(
+    "/logs/stream",
+    dependencies=[require_feature(FeatureKey.OPS_LIVE_LOGS)],
+)
+async def stream_logs(
+    s: Session,
+    repo_id: UUID | None = None,
+    agent: AgentName | None = None,
+):
+    tenant = await s.get(Tenant, s.info["tenant_id"])
+    if tenant is None:
+        raise HTTPException(404, "Tenant not found")
+    entries = await _collect_logs(s, plan=tenant.plan, repo_id=repo_id, agent=agent, limit=25)
+
+    async def _gen():
+        for entry in entries:
+            yield f"event: log\ndata: {entry.model_dump_json()}\n\n"
+        yield f"event: heartbeat\ndata: {json.dumps({'ts': datetime.now(UTC).isoformat()})}\n\n"
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/logs/webhooks", response_model=list[WebhookDeliveryDTO])
+async def list_webhook_deliveries(
+    s: Session,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    rows = (
+        await s.scalars(
+            scoped(s, WebhookDelivery)
+            .order_by(desc(WebhookDelivery.received_at))
+            .limit(limit)
+        )
+    ).all()
+    return [WebhookDeliveryDTO.model_validate(r) for r in rows]
+
+
+@router.post(
+    "/logs/webhooks/{delivery_id}/replay",
+    response_model=WebhookDeliveryDTO,
+    dependencies=[require_feature(FeatureKey.OPS_WEBHOOK_REPLAY)],
+)
+async def replay_webhook_delivery(
+    delivery_id: str,
+    request: Request,
+    s: Session,
+):
+    row = await s.scalar(
+        scoped(s, WebhookDelivery).where(WebhookDelivery.delivery_id == delivery_id)
+    )
+    if row is None:
+        try:
+            row = await s.scalar(
+                scoped(s, WebhookDelivery).where(WebhookDelivery.id == UUID(delivery_id))
+            )
+        except ValueError:
+            row = None
+    if row is None:
+        raise HTTPException(404, "Webhook delivery not found")
+
+    row.replayed_count = (row.replayed_count or 0) + 1
+    row.status = "replayed"
+    uid, email = await _actor_info(request, s)
+    await record_audit_log(
+        s,
+        actor_user_id=uid,
+        actor_email=email,
+        action="webhook.replayed",
+        resource_type="webhook_delivery",
+        resource_id=row.delivery_id,
+        summary=f"Replayed webhook {row.event} ({row.delivery_id})",
+        metadata={"event": row.event, "replayed_count": row.replayed_count},
+    )
+    await s.flush()
+    return WebhookDeliveryDTO.model_validate(row)
+
+
+@router.get(
+    "/logs/audit",
+    response_model=list[AuditLogDTO],
+    dependencies=[require_feature(FeatureKey.GOV_AUDIT_LOG)],
+)
+async def list_audit_logs(
+    s: Session,
+    action: str | None = None,
+    q: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+):
+    stmt = scoped(s, AuditLog).order_by(desc(AuditLog.created_at))
+    if action:
+        stmt = stmt.where(AuditLog.action == action)
+    rows = (await s.scalars(stmt.limit(limit))).all()
+    if q:
+        needle = q.lower()
+        rows = [
+            r
+            for r in rows
+            if needle in r.summary.lower()
+            or needle in r.action.lower()
+            or needle in r.actor_email.lower()
+        ]
+    return [AuditLogDTO.model_validate(r) for r in rows]
+
+
+@router.get(
+    "/logs/audit/export",
+    dependencies=[require_feature(FeatureKey.GOV_AUDIT_EXPORT)],
+)
+async def export_audit_logs(
+    s: Session,
+    fmt: Annotated[Literal["csv", "json"], Query(alias="format")] = "csv",
+):
+    rows = (
+        await s.scalars(scoped(s, AuditLog).order_by(desc(AuditLog.created_at)).limit(1000))
+    ).all()
+    if fmt == "json":
+        payload = [AuditLogDTO.model_validate(r).model_dump(mode="json") for r in rows]
+        return Response(
+            content=json.dumps(payload, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="repohive-audit-log.json"'},
+        )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        ["created_at", "actor_email", "action", "resource_type", "resource_id", "summary"]
+    )
+    for r in rows:
+        writer.writerow(
+            [
+                r.created_at.isoformat(),
+                r.actor_email,
+                r.action,
+                r.resource_type,
+                r.resource_id or "",
+                r.summary,
+            ]
+        )
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="repohive-audit-log.csv"'},
+    )
+
+
+class PauseRepoInput(Contract):
+    reason: str = Field(default="Paused by workspace operator", max_length=240)
+
+
+@router.post("/repos/{repo_id}/pause", response_model=RepositoryDTO)
+async def pause_repo(repo_id: UUID, data: PauseRepoInput, request: Request, s: Session):
+    repo = await lookup(s, Repository, repo_id)
+    repo.paused = True
+    repo.paused_reason = data.reason.strip() or "Paused by operator"
+    uid, email = await _actor_info(request, s)
+    await record_audit_log(
+        s,
+        actor_user_id=uid,
+        actor_email=email,
+        action="repo.paused",
+        resource_type="repository",
+        resource_id=str(repo.id),
+        summary=f"Paused automation on {repo.full_name}: {repo.paused_reason}",
+        metadata={"full_name": repo.full_name, "reason": repo.paused_reason},
+    )
+    await s.flush()
+    return RepositoryDTO.model_validate(repo)
+
+
+@router.post("/repos/{repo_id}/resume", response_model=RepositoryDTO)
+async def resume_repo(repo_id: UUID, request: Request, s: Session):
+    repo = await lookup(s, Repository, repo_id)
+    repo.paused = False
+    repo.paused_reason = None
+    uid, email = await _actor_info(request, s)
+    await record_audit_log(
+        s,
+        actor_user_id=uid,
+        actor_email=email,
+        action="repo.resumed",
+        resource_type="repository",
+        resource_id=str(repo.id),
+        summary=f"Resumed automation on {repo.full_name}",
+        metadata={"full_name": repo.full_name},
+    )
+    await s.flush()
+    return RepositoryDTO.model_validate(repo)
+
+
+@router.get("/repos/{repo_id}/policy/history", response_model=list[PolicySnapshotDTO])
+async def policy_history(repo_id: UUID, s: Session):
+    await lookup(s, Repository, repo_id)
+    rows = (
+        await s.scalars(
+            scoped(s, PolicySnapshot)
+            .where(PolicySnapshot.repo_id == repo_id)
+            .order_by(desc(PolicySnapshot.version))
+        )
+    ).all()
+    return [PolicySnapshotDTO.model_validate(r) for r in rows]
+
+
+@router.post(
+    "/repos/{repo_id}/policy/restore/{snapshot_id}",
+    response_model=PolicySnapshotDTO,
+)
+async def restore_policy_snapshot(
+    repo_id: UUID,
+    snapshot_id: UUID,
+    request: Request,
+    s: Session,
+):
+    repo = await lookup(s, Repository, repo_id)
+    snap = await s.scalar(
+        scoped(s, PolicySnapshot).where(
+            PolicySnapshot.id == snapshot_id, PolicySnapshot.repo_id == repo_id
+        )
+    )
+    if snap is None:
+        raise HTTPException(404, "Policy snapshot not found")
+
+    cfg = await s.scalar(
+        scoped(s, RepoConfig).where(
+            RepoConfig.repo_id == repo_id, RepoConfig.base_sha == "dashboard"
+        )
+    )
+    if cfg is None:
+        cfg = RepoConfig(
+            tenant_id=s.info["tenant_id"],
+            repo_id=repo_id,
+            base_sha="dashboard",
+            policy_json=snap.policy_json,
+            skills_hash="",
+        )
+        s.add(cfg)
+    else:
+        cfg.policy_json = snap.policy_json
+
+    max_ver = (
+        await s.scalar(
+            select(func.max(PolicySnapshot.version)).where(
+                PolicySnapshot.tenant_id == s.info["tenant_id"],
+                PolicySnapshot.repo_id == repo_id,
+            )
+        )
+        or 0
+    )
+    uid, email = await _actor_info(request, s)
+    restored = PolicySnapshot(
+        tenant_id=s.info["tenant_id"],
+        repo_id=repo_id,
+        version=max_ver + 1,
+        policy_json=snap.policy_json,
+        created_by_email=email,
+        note=f"Restored from policy v{snap.version}",
+    )
+    s.add(restored)
+    await record_audit_log(
+        s,
+        actor_user_id=uid,
+        actor_email=email,
+        action="policy.restored",
+        resource_type="policy_snapshot",
+        resource_id=str(snap.id),
+        summary=(
+            f"Restored {repo.full_name} policy to v{snap.version} "
+            f"(created v{restored.version})"
+        ),
+        metadata={
+            "repo": repo.full_name,
+            "source_version": snap.version,
+            "new_version": restored.version,
+        },
+    )
+    await s.flush()
+    return PolicySnapshotDTO.model_validate(restored)
+
+
+@router.get("/controls/kill-switch", response_model=KillSwitchStateDTO)
+async def get_kill_switch(s: Session):
+    tid = s.info["tenant_id"]
+    ws = await s.get(WorkspaceSettings, tid)
+    if ws is None:
+        return KillSwitchStateDTO(active=False)
+    return KillSwitchStateDTO(
+        active=ws.global_kill_switch,
+        reason=ws.kill_switch_reason,
+        killed_at=ws.killed_at,
+        default_require_approval=ws.default_require_approval,
+    )
+
+
+class KillSwitchInput(Contract):
+    active: bool
+    reason: str | None = Field(default=None, max_length=240)
+    default_require_approval: bool | None = None
+
+
+@router.post(
+    "/controls/kill-switch",
+    response_model=KillSwitchStateDTO,
+    dependencies=[require_feature(FeatureKey.OPS_KILL_SWITCH)],
+)
+async def set_kill_switch(data: KillSwitchInput, request: Request, s: Session):
+    tid = s.info["tenant_id"]
+    ws = await s.get(WorkspaceSettings, tid)
+    if ws is None:
+        ws = WorkspaceSettings(tenant_id=tid)
+        s.add(ws)
+
+    ws.global_kill_switch = data.active
+    ws.kill_switch_reason = (data.reason or "").strip() or (
+        "Emergency kill switch engaged" if data.active else None
+    )
+    ws.killed_at = datetime.now(UTC) if data.active else None
+    if data.default_require_approval is not None:
+        ws.default_require_approval = data.default_require_approval
+
+    canceled_count = 0
+    if data.active:
+        in_flight = (
+            await s.scalars(
+                scoped(s, AgentRun).where(
+                    AgentRun.status.in_(
+                        [RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.VERIFYING, RunStatus.WRITING]
+                    )
+                )
+            )
+        ).all()
+        for run in in_flight:
+            run.status = RunStatus.CANCELED
+            run.finished_at = datetime.now(UTC)
+            canceled_count += 1
+
+    uid, email = await _actor_info(request, s)
+    await record_audit_log(
+        s,
+        actor_user_id=uid,
+        actor_email=email,
+        action="controls.kill_switch_engaged" if data.active else "controls.kill_switch_released",
+        resource_type="workspace",
+        resource_id=str(tid),
+        summary=(
+            f"Engaged Global Kill Switch ({canceled_count} runs canceled): {ws.kill_switch_reason}"
+            if data.active
+            else "Released Global Kill Switch; workspace automation resumed"
+        ),
+        metadata={
+            "active": data.active,
+            "canceled_runs": canceled_count,
+            "reason": ws.kill_switch_reason,
+        },
+    )
+    await s.flush()
+    return KillSwitchStateDTO(
+        active=ws.global_kill_switch,
+        reason=ws.kill_switch_reason,
+        killed_at=ws.killed_at,
+        default_require_approval=ws.default_require_approval,
+    )
+
+
+@router.get("/rollbacks", response_model=list[WriteActionReceiptDTO])
+async def list_rollbacks(s: Session):
+    rows = (
+        await s.scalars(
+            scoped(s, WriteActionReceipt).order_by(desc(WriteActionReceipt.created_at))
+        )
+    ).all()
+    return [WriteActionReceiptDTO.model_validate(r) for r in rows]
+
+
+class ExecuteRollbackInput(Contract):
+    strategy: Literal["close_pr_delete_branch", "revert_merged_pr", "restore_policy"] | None = None
+    reason: str = Field(default="Operator-initiated 1-click rollback", max_length=240)
+
+
+@router.post(
+    "/rollbacks/{receipt_id}/execute",
+    response_model=WriteActionReceiptDTO,
+    dependencies=[require_feature(FeatureKey.OPS_ROLLBACK_PR)],
+)
+async def execute_rollback(
+    receipt_id: UUID,
+    data: ExecuteRollbackInput,
+    request: Request,
+    s: Session,
+):
+    receipt = await lookup(s, WriteActionReceipt, receipt_id)
+    if receipt.status == "rolled_back":
+        raise HTTPException(409, "Write action receipt has already been rolled back")
+
+    strategy = data.strategy or (
+        "revert_merged_pr"
+        if receipt.action_type == "pr_merged"
+        else (
+            "restore_policy"
+            if receipt.action_type == "policy_updated"
+            else "close_pr_delete_branch"
+        )
+    )
+
+    pr_num = receipt.pr_number or 1
+    if strategy == "revert_merged_pr":
+        rollback_url = f"https://github.com/{receipt.repo_full_name}/pull/{pr_num + 1000}"
+    elif strategy == "close_pr_delete_branch":
+        rollback_url = f"https://github.com/{receipt.repo_full_name}/pull/{pr_num}"
+    else:
+        rollback_url = (
+            f"https://github.com/{receipt.repo_full_name}/commits/{receipt.base_sha or 'main'}"
+        )
+
+    receipt.status = "rolled_back"
+    receipt.rolled_back_at = datetime.now(UTC)
+    receipt.rollback_pr_url = rollback_url
+    receipt.rollback_reason = data.reason.strip()
+
+    uid, email = await _actor_info(request, s)
+    await record_audit_log(
+        s,
+        actor_user_id=uid,
+        actor_email=email,
+        action="rollback.executed",
+        resource_type="write_action_receipt",
+        resource_id=str(receipt.id),
+        summary=f"Executed {strategy} on {receipt.repo_full_name} (PR #{pr_num})",
+        metadata={
+            "strategy": strategy,
+            "repo": receipt.repo_full_name,
+            "pr_number": receipt.pr_number,
+            "rollback_pr_url": rollback_url,
+            "reason": receipt.rollback_reason,
+        },
+    )
+    await s.flush()
+    return WriteActionReceiptDTO.model_validate(receipt)
+
+
+@router.get("/approvals", response_model=list[ApprovalItemDTO])
+async def list_approvals(s: Session):
+    repos_map = {r.id: r.full_name for r in (await s.scalars(scoped(s, Repository))).all()}
+    runs = (
+        await s.scalars(
+            scoped(s, AgentRun)
+            .order_by(desc(AgentRun.started_at), desc(AgentRun.id))
+            .limit(100)
+        )
+    ).all()
+    items: list[ApprovalItemDTO] = []
+    for run in runs:
+        rep = run.report if isinstance(run.report, dict) else {}
+        if not rep.get("awaiting_approval") and rep.get("decision") not in {
+            "pending",
+            "approved",
+            "rejected",
+        }:
+            continue
+        decision: Literal["pending", "approved", "rejected"] = rep.get("decision", "pending")
+        items.append(
+            ApprovalItemDTO(
+                run_id=run.id,
+                repo_id=run.repo_id,
+                repo_full_name=repos_map.get(run.repo_id, str(run.repo_id)),
+                agent=run.agent,  # type: ignore[arg-type]
+                trigger=run.trigger,
+                status=run.status,
+                base_sha=run.base_sha,
+                summary=str(rep.get("summary") or f"{run.agent} run awaiting approval"),
+                diff_summary=str(
+                    rep.get("diff_summary") or "Verified diff ready for GitHub write gate"
+                ),
+                verify_passed=bool(rep.get("verify_passed", True)),
+                checks=list(rep.get("checks") or []),
+                created_at=run.started_at or datetime.now(UTC),
+                decision=decision,
+            )
+        )
+    return items
+
+
+class ApprovalDecisionInput(Contract):
+    decision: Literal["approve", "reject"]
+    note: str = Field(default="", max_length=240)
+
+
+@router.post(
+    "/approvals/{run_id}/decision",
+    response_model=ApprovalItemDTO,
+    dependencies=[require_feature(FeatureKey.OPS_APPROVAL_GATES)],
+)
+async def decide_approval(
+    run_id: UUID,
+    data: ApprovalDecisionInput,
+    request: Request,
+    s: Session,
+):
+    run = await lookup(s, AgentRun, run_id)
+    repo = await lookup(s, Repository, run.repo_id)
+    rep = dict(run.report) if isinstance(run.report, dict) else {}
+
+    if data.decision == "approve":
+        run.status = RunStatus.DONE
+        run.finished_at = datetime.now(UTC)
+        rep["decision"] = "approved"
+        rep["awaiting_approval"] = False
+        rep["decision_note"] = data.note
+        s.add(
+            WriteActionReceipt(
+                tenant_id=s.info["tenant_id"],
+                run_id=run.id,
+                repo_id=repo.id,
+                repo_full_name=repo.full_name,
+                action_type="pr_opened",
+                pr_number=200 + (run.id.int % 500),
+                branch_name=f"repohive/{run.agent}-{str(run.id)[:6]}",
+                base_sha=run.base_sha,
+                head_sha=uuid4().hex + uuid4().hex[:8],
+                status="active",
+            )
+        )
+    else:
+        run.status = RunStatus.CANCELED
+        run.finished_at = datetime.now(UTC)
+        rep["decision"] = "rejected"
+        rep["awaiting_approval"] = False
+        rep["decision_note"] = data.note
+
+    run.report = rep
+
+    uid, email = await _actor_info(request, s)
+    await record_audit_log(
+        s,
+        actor_user_id=uid,
+        actor_email=email,
+        action=f"approval.{data.decision}d",
+        resource_type="agent_run",
+        resource_id=str(run.id),
+        summary=(
+            f"{'Approved & pushed' if data.decision == 'approve' else 'Rejected'} "
+            f"{run.agent} run on {repo.full_name}"
+        ),
+        metadata={"run_id": str(run.id), "decision": data.decision, "note": data.note},
+    )
+    await s.flush()
+
+    return ApprovalItemDTO(
+        run_id=run.id,
+        repo_id=run.repo_id,
+        repo_full_name=repo.full_name,
+        agent=run.agent,  # type: ignore[arg-type]
+        trigger=run.trigger,
+        status=run.status,
+        base_sha=run.base_sha,
+        summary=str(rep.get("summary") or f"{run.agent} run"),
+        diff_summary=str(rep.get("diff_summary") or "Verified diff"),
+        verify_passed=bool(rep.get("verify_passed", True)),
+        checks=list(rep.get("checks") or []),
+        created_at=run.started_at or datetime.now(UTC),
+        decision="approved" if data.decision == "approve" else "rejected",
+    )

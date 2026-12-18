@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1.7
+# Hardened zero-credential sandbox base image for RepoHive agent runs.
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git ca-certificates curl ripgrep bubblewrap build-essential \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && npm install -g pnpm@10.32.1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:0.7.12 /uv /uvx /usr/local/bin/
+
+RUN groupadd --system sandbox && useradd --system --gid sandbox --create-home --home-dir /home/sandbox sandbox
+RUN mkdir -p /workspace && chown sandbox:sandbox /workspace
+
+WORKDIR /workspace
+USER sandbox
+
+ENV HOME=/home/sandbox \
+    GIT_TERMINAL_PROMPT=0 \
+    PYTHONUNBUFFERED=1
+
+CMD ["sleep", "infinity"]

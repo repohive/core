@@ -1,0 +1,333 @@
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+from uuid import UUID, uuid4
+
+from repohive_contracts.core import Mode, Plan, RunStatus
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    LargeBinary,
+    Numeric,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+type Document = dict[str, Any]
+JsonType = JSON().with_variant(JSONB(), "postgresql")
+
+
+class Base(DeclarativeBase):
+    type_annotation_map = {datetime: DateTime(timezone=True)}
+
+
+class Identity:
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+
+
+class Scoped(Identity):
+    tenant_id: Mapped[UUID] = mapped_column(ForeignKey("tenants.id"), index=True)
+
+
+def tenant_fk(column: str, parent: str) -> ForeignKeyConstraint:
+    return ForeignKeyConstraint(["tenant_id", column], [f"{parent}.tenant_id", f"{parent}.id"])
+
+
+class Tenant(Identity, Base):
+    __tablename__ = "tenants"
+    slug: Mapped[str] = mapped_column(unique=True)
+    mode: Mapped[Mode] = mapped_column(default=Mode.CLOUD)
+    plan: Mapped[Plan] = mapped_column(default=Plan.FREE)
+    stripe_customer_id: Mapped[str | None] = mapped_column(unique=True)
+    stripe_subscription_id: Mapped[str | None] = mapped_column(unique=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class GithubInstallation(Scoped, Base):
+    __tablename__ = "github_installations"
+    github_id: Mapped[int] = mapped_column(BigInteger, unique=True)
+    account_login: Mapped[str]
+    permissions: Mapped[Document] = mapped_column(JsonType)
+    suspended_at: Mapped[datetime | None]
+    __table_args__ = (UniqueConstraint("tenant_id", "id"),)
+
+
+class Repository(Scoped, Base):
+    __tablename__ = "repositories"
+    installation_id: Mapped[UUID]
+    github_id: Mapped[int] = mapped_column(BigInteger)
+    full_name: Mapped[str]
+    default_branch: Mapped[str]
+    is_private: Mapped[bool]
+    enabled: Mapped[bool] = mapped_column(default=False)
+    paused: Mapped[bool] = mapped_column(default=False)
+    paused_reason: Mapped[str | None] = mapped_column(default=None)
+    __table_args__ = (
+        tenant_fk("installation_id", "github_installations"),
+        UniqueConstraint("tenant_id", "github_id"),
+        UniqueConstraint("tenant_id", "id"),
+    )
+
+
+class RepoConfig(Scoped, Base):
+    __tablename__ = "repo_configs"
+    repo_id: Mapped[UUID]
+    base_sha: Mapped[str]
+    policy_json: Mapped[Document] = mapped_column(JsonType)
+    skills_hash: Mapped[str]
+    __table_args__ = (tenant_fk("repo_id", "repositories"), UniqueConstraint("repo_id", "base_sha"))
+
+
+class PlanBoard(Scoped, Base):
+    __tablename__ = "plan_boards"
+    repo_id: Mapped[UUID]
+    issue_number: Mapped[int]
+    status: Mapped[str] = mapped_column(default="pending_approval")
+    __table_args__ = (
+        tenant_fk("repo_id", "repositories"),
+        UniqueConstraint("repo_id", "issue_number"),
+        UniqueConstraint("tenant_id", "id"),
+    )
+
+
+class PlanItem(Scoped, Base):
+    __tablename__ = "plan_tasks"
+    board_id: Mapped[UUID]
+    key: Mapped[str]
+    position: Mapped[int]
+    title: Mapped[str]
+    file_scope: Mapped[list[str]] = mapped_column(JsonType)
+    depends_on: Mapped[list[str]] = mapped_column(JsonType)
+    status: Mapped[str] = mapped_column(default="pending")
+    __table_args__ = (
+        tenant_fk("board_id", "plan_boards"),
+        UniqueConstraint("tenant_id", "id"),
+        UniqueConstraint("board_id", "position"),
+        UniqueConstraint("board_id", "key"),
+    )
+
+
+class WebhookDelivery(Scoped, Base):
+    __tablename__ = "webhook_deliveries"
+    delivery_id: Mapped[str] = mapped_column(unique=True)
+    event: Mapped[str]
+    repo_full_name: Mapped[str | None] = mapped_column(default=None)
+    status: Mapped[str] = mapped_column(default="processed")
+    payload_json: Mapped[Document | None] = mapped_column(JsonType, default=None)
+    replayed_count: Mapped[int] = mapped_column(default=0)
+    received_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    __table_args__ = (UniqueConstraint("tenant_id", "id"),)
+
+
+class AgentRun(Scoped, Base):
+    __tablename__ = "agent_runs"
+    repo_id: Mapped[UUID]
+    task_id: Mapped[UUID | None]
+    delivery_id: Mapped[UUID | None]
+    workflow_id: Mapped[str] = mapped_column(unique=True)
+    agent: Mapped[str]
+    trigger: Mapped[str]
+    base_sha: Mapped[str]
+    status: Mapped[RunStatus] = mapped_column(default=RunStatus.QUEUED)
+    report: Mapped[Document | None] = mapped_column(JsonType, nullable=True)
+    started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+    __table_args__ = (
+        tenant_fk("repo_id", "repositories"),
+        tenant_fk("task_id", "plan_tasks"),
+        tenant_fk("delivery_id", "webhook_deliveries"),
+        UniqueConstraint("delivery_id", "agent"),
+        UniqueConstraint("tenant_id", "id"),
+        Index("ix_runs_tenant_repo_status", "tenant_id", "repo_id", "status"),
+    )
+
+
+class RunStep(Scoped, Base):
+    __tablename__ = "run_steps"
+    run_id: Mapped[UUID]
+    seq: Mapped[int]
+    kind: Mapped[str]
+    input: Mapped[Document] = mapped_column(JsonType)
+    output: Mapped[Document | None] = mapped_column(JsonType, nullable=True)
+    cost_tokens: Mapped[int] = mapped_column(default=0)
+    __table_args__ = (tenant_fk("run_id", "agent_runs"), UniqueConstraint("run_id", "seq"))
+
+
+class UsageLedger(Scoped, Base):
+    __tablename__ = "usage_ledger"
+    run_id: Mapped[UUID | None]
+    meter: Mapped[str]
+    quantity: Mapped[Decimal] = mapped_column(Numeric(18, 6))
+    source: Mapped[str]
+    event_key: Mapped[str | None]
+    at: Mapped[datetime] = mapped_column(server_default=func.now())
+    __table_args__ = (
+        tenant_fk("run_id", "agent_runs"),
+        UniqueConstraint("tenant_id", "event_key", "meter"),
+        Index("ix_usage_tenant_at", "tenant_id", "at"),
+    )
+
+
+class ProviderKey(Scoped, Base):
+    __tablename__ = "provider_keys"
+    provider: Mapped[str]
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    key_version: Mapped[str]
+    __table_args__ = (UniqueConstraint("tenant_id", "provider"),)
+
+
+class User(Identity, Base):
+    __tablename__ = "users"
+    email: Mapped[str] = mapped_column(unique=True, index=True)
+    name: Mapped[str]
+    password_hash: Mapped[str | None]
+    github_login: Mapped[str | None] = mapped_column(unique=True)
+    avatar_url: Mapped[str | None]
+    default_tenant_id: Mapped[UUID | None] = mapped_column(ForeignKey("tenants.id"))
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class TenantMembership(Scoped, Base):
+    __tablename__ = "tenant_memberships"
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    role: Mapped[str] = mapped_column(default="owner")
+    __table_args__ = (UniqueConstraint("tenant_id", "user_id"),)
+
+
+class UserSession(Scoped, Base):
+    __tablename__ = "user_sessions"
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str] = mapped_column(unique=True, index=True)
+    expires_at: Mapped[datetime]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class WorkspaceSettings(Base):
+    __tablename__ = "workspace_settings"
+    tenant_id: Mapped[UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True
+    )
+    github_app_id: Mapped[str | None]
+    github_app_slug: Mapped[str | None]
+    github_private_key_enc: Mapped[str | None]
+    github_webhook_secret_enc: Mapped[str | None]
+    llm_mode: Mapped[str] = mapped_column(default="byok")
+    default_model: Mapped[str] = mapped_column(default="openai/gpt-4o-mini")
+    fallback_models_json: Mapped[list[str]] = mapped_column(JsonType, default=list)
+    openai_api_key_enc: Mapped[str | None]
+    anthropic_api_key_enc: Mapped[str | None]
+    openrouter_api_key_enc: Mapped[str | None]
+    sandbox_driver: Mapped[str] = mapped_column(default="docker")
+    max_concurrency: Mapped[int] = mapped_column(default=4)
+    self_dogfood_repo: Mapped[str | None]
+    global_kill_switch: Mapped[bool] = mapped_column(default=False)
+    kill_switch_reason: Mapped[str | None] = mapped_column(default=None)
+    killed_at: Mapped[datetime | None] = mapped_column(default=None)
+    default_require_approval: Mapped[bool] = mapped_column(default=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ContactSubmission(Identity, Base):
+    __tablename__ = "contact_submissions"
+    name: Mapped[str]
+    email: Mapped[str]
+    company: Mapped[str | None]
+    topic: Mapped[str]
+    message: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class FeatureFlag(Base):
+    __tablename__ = "feature_flags"
+    key: Mapped[str] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    description: Mapped[str]
+    category: Mapped[str]
+    stage: Mapped[str] = mapped_column(default="ga")
+    min_plan: Mapped[Plan] = mapped_column(default=Plan.FREE)
+    beta_eligible_plans_json: Mapped[list[str]] = mapped_column(JsonType, default=list)
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now()
+    )
+
+
+class TenantBetaEnrollment(Scoped, Base):
+    __tablename__ = "tenant_beta_enrollments"
+    feature_key: Mapped[str] = mapped_column(index=True)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    enrolled_by_user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    __table_args__ = (UniqueConstraint("tenant_id", "feature_key"),)
+
+
+class TenantEntitlementOverride(Scoped, Base):
+    __tablename__ = "tenant_entitlement_overrides"
+    feature_key: Mapped[str] = mapped_column(index=True)
+    allowed: Mapped[bool]
+    limit_value: Mapped[int | None] = mapped_column(default=None)
+    reason: Mapped[str | None] = mapped_column(default=None)
+    expires_at: Mapped[datetime | None] = mapped_column(default=None)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    __table_args__ = (UniqueConstraint("tenant_id", "feature_key"),)
+
+
+class AuditLog(Scoped, Base):
+    __tablename__ = "audit_logs"
+    actor_user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_email: Mapped[str]
+    action: Mapped[str] = mapped_column(index=True)
+    resource_type: Mapped[str]
+    resource_id: Mapped[str | None] = mapped_column(default=None)
+    summary: Mapped[str]
+    metadata_json: Mapped[Document] = mapped_column(JsonType, default=dict)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now(), index=True)
+
+
+class WriteActionReceipt(Scoped, Base):
+    __tablename__ = "write_action_receipts"
+    run_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    repo_id: Mapped[UUID]
+    repo_full_name: Mapped[str]
+    action_type: Mapped[str]
+    pr_number: Mapped[int | None] = mapped_column(default=None)
+    branch_name: Mapped[str | None] = mapped_column(default=None)
+    base_sha: Mapped[str | None] = mapped_column(default=None)
+    head_sha: Mapped[str | None] = mapped_column(default=None)
+    merge_commit_sha: Mapped[str | None] = mapped_column(default=None)
+    status: Mapped[str] = mapped_column(default="active")
+    rolled_back_at: Mapped[datetime | None] = mapped_column(default=None)
+    rollback_pr_url: Mapped[str | None] = mapped_column(default=None)
+    rollback_reason: Mapped[str | None] = mapped_column(default=None)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now(), index=True)
+    __table_args__ = (
+        tenant_fk("repo_id", "repositories"),
+        Index("ix_receipts_tenant_status", "tenant_id", "status"),
+    )
+
+
+class PolicySnapshot(Scoped, Base):
+    __tablename__ = "policy_snapshots"
+    repo_id: Mapped[UUID]
+    version: Mapped[int]
+    policy_json: Mapped[Document] = mapped_column(JsonType)
+    created_by_email: Mapped[str]
+    note: Mapped[str | None] = mapped_column(default=None)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    __table_args__ = (
+        tenant_fk("repo_id", "repositories"),
+        UniqueConstraint("repo_id", "version"),
+    )

@@ -1,0 +1,52 @@
+[project]
+name = "repohive"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio", "ruff", "httpx", "respx", "aiosqlite", "import-linter", "ty"]
+
+[tool.uv.workspace]
+members = ["packages/*", "services/*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "ASYNC"]
+# The shared runner API propagates wall-clock timeouts into backend SDK calls.
+ignore = ["ASYNC109"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.uv.sources]
+repohive-contracts = { workspace = true }
+repohive-db = { workspace = true }
+repohive-policy = { workspace = true }
+repohive-github = { workspace = true }
+repohive-llm = { workspace = true }
+repohive-sandbox = { workspace = true }
+repohive-agents = { workspace = true }
+repohive-billing = { workspace = true }
+repohive-observability = { workspace = true }
+repohive-api = { workspace = true }
+repohive-worker = { workspace = true }
+
+[tool.importlinter]
+root_packages = ["repohive_contracts", "repohive_db", "repohive_policy", "repohive_github", "repohive_llm", "repohive_sandbox", "repohive_agents", "repohive_billing", "repohive_observability", "repohive_api", "repohive_worker"]
+[[tool.importlinter.contracts]]
+name = "Agents and sandbox tools cannot reach the GitHub writer"
+type = "forbidden"
+source_modules = ["repohive_agents", "repohive_sandbox", "repohive_llm", "repohive_policy"]
+forbidden_modules = ["repohive_github"]
+
+[[tool.importlinter.contracts]]
+name = "Core packages cannot import deployables"
+type = "forbidden"
+source_modules = ["repohive_contracts", "repohive_db", "repohive_policy", "repohive_github", "repohive_llm", "repohive_sandbox", "repohive_agents", "repohive_billing", "repohive_observability"]
+forbidden_modules = ["repohive_api", "repohive_worker"]

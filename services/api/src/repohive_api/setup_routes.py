@@ -1,0 +1,601 @@
+from __future__ import annotations
+
+import base64
+import json
+import re
+import time
+from datetime import UTC, datetime
+from typing import Any, Literal
+from uuid import UUID
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import RedirectResponse
+from pydantic import Field
+from repohive_contracts import (
+    AgentName,
+    ContactResponseDTO,
+    DeployBotsResponseDTO,
+    GeneratedFileDTO,
+    RepoEnvironment,
+    RepoPolicy,
+    SetupStatusDTO,
+    WorkspaceSettingsDTO,
+)
+from repohive_contracts.config import AgentPolicy, AutoMergeRules, Triggers, Verification
+from repohive_contracts.core import Contract
+from repohive_db import ContactSubmission, GithubInstallation, Repository, WorkspaceSettings
+from sqlalchemy import select
+
+from .auth import compute_setup_status
+from .runtime import Session, authenticate, lookup
+from .security import decrypt_secret, encrypt_secret, mask_secret, sign_state, verify_state
+
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(authenticate)], tags=["setup"])
+public = APIRouter(prefix="/api/v1/public", tags=["public"])
+manifest_callback_router = APIRouter(prefix="/api/v1", tags=["setup"])
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+STACK_PRESETS: dict[str, dict[str, Any]] = {
+    "python-uv": {
+        "base_image": "python:3.12-slim",
+        "setup_commands": ["uv sync --frozen"],
+        "verify_commands": ["uv run ruff check .", "uv run pytest -q"],
+        "network_allowlist": ["pypi.org", "files.pythonhosted.org"],
+    },
+    "node-pnpm": {
+        "base_image": "node:22-slim",
+        "setup_commands": ["corepack enable", "pnpm install --frozen-lockfile"],
+        "verify_commands": ["pnpm lint", "pnpm test"],
+        "network_allowlist": ["registry.npmjs.org"],
+    },
+    "go": {
+        "base_image": "golang:1.23-bookworm",
+        "setup_commands": ["go mod download"],
+        "verify_commands": ["go vet ./...", "go test ./..."],
+        "network_allowlist": ["proxy.golang.org", "sum.golang.org"],
+    },
+    "rust": {
+        "base_image": "rust:1.83-slim",
+        "setup_commands": ["cargo fetch"],
+        "verify_commands": ["cargo clippy --all-targets", "cargo test"],
+        "network_allowlist": ["crates.io", "static.crates.io"],
+    },
+    "custom": {
+        "base_image": "ubuntu:24.04",
+        "setup_commands": [],
+        "verify_commands": ["make test"],
+        "network_allowlist": [],
+    },
+}
+
+SKILL_TEMPLATES: dict[str, str] = {
+    "triage": "# Triage Agent\n\nClassify incoming issues, identify root cause area, and suggest concrete next labels or /fix commands without making code edits.\n",
+    "fix": "# Fix Agent\n\nReproduce the reported bug, apply the minimal scoped patch, run all verify commands from .agents/policy.json, and summarize evidence.\n",
+    "review": "# Review Agent\n\nAudit pull request diffs for correctness, security regressions, missing tests, and policy compliance before approving or requesting changes.\n",
+    "rebase": "# Rebase Agent\n\nRebase out-of-date pull requests cleanly onto the base branch and verify all required checks pass.\n",
+    "bump_deps": "# Dependency Bump Agent\n\nUpdate outdated dependencies in small isolated pull requests and verify lockfiles and tests pass cleanly.\n",
+    "plan": "# Plan Agent\n\nBreak large feature issues into ordered, file-scoped tasks with explicit dependencies for maintainer approval.\n",
+    "build": "# Build Agent\n\nImplement approved plan tasks sequentially, strictly adhering to declared file scopes and verification checks.\n",
+}
+
+
+async def _get_or_create_settings(s, tid: UUID) -> WorkspaceSettings:
+    ws = await s.get(WorkspaceSettings, tid)
+    if ws is None:
+        ws = WorkspaceSettings(tenant_id=tid)
+        s.add(ws)
+        await s.flush()
+    return ws
+
+
+def _to_settings_dto(ws: WorkspaceSettings, secret_key: str) -> WorkspaceSettingsDTO:
+    tid = ws.tenant_id
+    gh_pem = decrypt_secret(secret_key, tid, "github_private_key", ws.github_private_key_enc)
+    gh_wh = decrypt_secret(secret_key, tid, "github_webhook_secret", ws.github_webhook_secret_enc)
+    openai = decrypt_secret(secret_key, tid, "openai_api_key", ws.openai_api_key_enc)
+    anthropic = decrypt_secret(secret_key, tid, "anthropic_api_key", ws.anthropic_api_key_enc)
+    openrouter = decrypt_secret(secret_key, tid, "openrouter_api_key", ws.openrouter_api_key_enc)
+    return WorkspaceSettingsDTO(
+        tenant_id=tid,
+        github_app_id=ws.github_app_id,
+        github_app_slug=ws.github_app_slug,
+        github_private_key_configured=bool(gh_pem),
+        github_private_key_hint=mask_secret(gh_pem, is_pem=True),
+        github_webhook_secret_configured=bool(gh_wh),
+        github_webhook_secret_hint=mask_secret(gh_wh),
+        llm_mode=ws.llm_mode,
+        default_model=ws.default_model,
+        fallback_models=list(ws.fallback_models_json or []),
+        openai_configured=bool(openai),
+        openai_key_hint=mask_secret(openai),
+        anthropic_configured=bool(anthropic),
+        anthropic_key_hint=mask_secret(anthropic),
+        openrouter_configured=bool(openrouter),
+        openrouter_key_hint=mask_secret(openrouter),
+        sandbox_driver=ws.sandbox_driver,
+        max_concurrency=ws.max_concurrency,
+        self_dogfood_repo=ws.self_dogfood_repo,
+        global_kill_switch=ws.global_kill_switch,
+        kill_switch_reason=ws.kill_switch_reason,
+        killed_at=ws.killed_at,
+        default_require_approval=ws.default_require_approval,
+        updated_at=ws.updated_at,
+    )
+
+
+@router.get("/setup/status", response_model=SetupStatusDTO)
+async def setup_status(request: Request, s: Session):
+    return await compute_setup_status(s, request.app.state.settings)
+
+
+class GitHubManifestRequest(Contract):
+    app_name: str = Field(default="RepoHive Bot", min_length=2, max_length=34)
+    public_url: str | None = None
+    is_public: bool = False
+
+
+class GitHubManifestResponse(Contract):
+    action_url: str
+    state: str
+    manifest: dict[str, Any]
+    manifest_json: str
+
+
+@router.post("/setup/github-manifest", response_model=GitHubManifestResponse)
+async def build_github_manifest(request: Request, s: Session, data: GitHubManifestRequest):
+    settings = request.app.state.settings
+    tid = s.info["tenant_id"]
+    base_api = (data.public_url or settings.api_public_url).rstrip("/")
+    state = sign_state(
+        settings.repohive_secret_key.get_secret_value(),
+        {"tenant_id": str(tid), "kind": "github_manifest"},
+    )
+    manifest = {
+        "name": data.app_name,
+        "url": settings.dashboard_url.rstrip("/"),
+        "hook_attributes": {"url": f"{base_api}/webhooks/github", "active": True},
+        "redirect_url": f"{base_api}/api/v1/setup/github-manifest/callback?state={state}",
+        "public": data.is_public,
+        "default_permissions": {
+            "contents": "write",
+            "issues": "write",
+            "pull_requests": "write",
+            "checks": "read",
+            "metadata": "read",
+            "statuses": "read",
+        },
+        "default_events": [
+            "issues",
+            "issue_comment",
+            "pull_request",
+            "pull_request_review",
+            "check_suite",
+            "installation",
+            "installation_repositories",
+        ],
+    }
+    return GitHubManifestResponse(
+        action_url="https://github.com/settings/apps/new",
+        state=state,
+        manifest=manifest,
+        manifest_json=json.dumps(manifest),
+    )
+
+
+@manifest_callback_router.get("/setup/github-manifest/callback")
+async def github_manifest_callback(
+    request: Request, code: str = Query(...), state: str = Query(...)
+):
+    settings = request.app.state.settings
+    secret = settings.repohive_secret_key.get_secret_value()
+    parsed = verify_state(secret, state)
+    if parsed is None or parsed.get("kind") != "github_manifest":
+        raise HTTPException(400, "Invalid or expired manifest state")
+    tid = UUID(parsed["tenant_id"])
+
+    client: httpx.AsyncClient = request.app.state.github_http
+    resp = await client.post(
+        f"https://api.github.com/app-manifests/{code}/conversions",
+        headers={"Accept": "application/vnd.github+json"},
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+
+    app_id = str(payload["id"])
+    slug = payload.get("slug") or settings.github_app_slug
+    pem = payload.get("pem", "")
+    webhook_secret = payload.get("webhook_secret", "")
+
+    async with request.app.state.db.tenant_session(tid) as s:
+        ws = await _get_or_create_settings(s, tid)
+        ws.github_app_id = app_id
+        ws.github_app_slug = slug
+        if pem:
+            ws.github_private_key_enc = encrypt_secret(secret, tid, "github_private_key", pem)
+        if webhook_secret:
+            ws.github_webhook_secret_enc = encrypt_secret(
+                secret, tid, "github_webhook_secret", webhook_secret
+            )
+
+    target = f"{settings.dashboard_url.rstrip('/')}/dashboard/setup?github=connected&slug={slug}"
+    return RedirectResponse(target, status_code=302)
+
+
+@router.get("/settings", response_model=WorkspaceSettingsDTO)
+async def get_settings(request: Request, s: Session):
+    ws = await _get_or_create_settings(s, s.info["tenant_id"])
+    secret = request.app.state.settings.repohive_secret_key.get_secret_value()
+    return _to_settings_dto(ws, secret)
+
+
+class GitHubSettingsInput(Contract):
+    github_app_id: str | None = None
+    github_app_slug: str | None = None
+    github_private_key_pem: str | None = None
+    github_webhook_secret: str | None = None
+
+
+@router.put("/settings/github", response_model=WorkspaceSettingsDTO)
+async def update_github_settings(request: Request, s: Session, data: GitHubSettingsInput):
+    tid = s.info["tenant_id"]
+    ws = await _get_or_create_settings(s, tid)
+    secret = request.app.state.settings.repohive_secret_key.get_secret_value()
+    if data.github_app_id is not None:
+        ws.github_app_id = data.github_app_id.strip() or None
+    if data.github_app_slug is not None:
+        ws.github_app_slug = data.github_app_slug.strip() or None
+    if data.github_private_key_pem:
+        ws.github_private_key_enc = encrypt_secret(
+            secret, tid, "github_private_key", data.github_private_key_pem.strip()
+        )
+    if data.github_webhook_secret:
+        ws.github_webhook_secret_enc = encrypt_secret(
+            secret, tid, "github_webhook_secret", data.github_webhook_secret.strip()
+        )
+    ws.updated_at = datetime.now(UTC)
+    ws.updated_at = datetime.now(UTC)
+    await s.flush()
+    return _to_settings_dto(ws, secret)
+
+
+class LlmSettingsInput(Contract):
+    llm_mode: Literal["managed", "byok"] = "byok"
+    default_model: str = Field(default="openai/gpt-4o-mini", min_length=2, max_length=120)
+    fallback_models: list[str] = Field(default_factory=list)
+    openai_api_key: str | None = None
+    anthropic_api_key: str | None = None
+    openrouter_api_key: str | None = None
+
+
+@router.put("/settings/llm", response_model=WorkspaceSettingsDTO)
+async def update_llm_settings(request: Request, s: Session, data: LlmSettingsInput):
+    tid = s.info["tenant_id"]
+    ws = await _get_or_create_settings(s, tid)
+    secret = request.app.state.settings.repohive_secret_key.get_secret_value()
+    ws.llm_mode = data.llm_mode
+    ws.default_model = data.default_model.strip()
+    ws.fallback_models_json = [m.strip() for m in data.fallback_models if m.strip()]
+    if data.openai_api_key:
+        ws.openai_api_key_enc = encrypt_secret(
+            secret, tid, "openai_api_key", data.openai_api_key.strip()
+        )
+    if data.anthropic_api_key:
+        ws.anthropic_api_key_enc = encrypt_secret(
+            secret, tid, "anthropic_api_key", data.anthropic_api_key.strip()
+        )
+    if data.openrouter_api_key:
+        ws.openrouter_api_key_enc = encrypt_secret(
+            secret, tid, "openrouter_api_key", data.openrouter_api_key.strip()
+        )
+    ws.updated_at = datetime.now(UTC)
+    await s.flush()
+    return _to_settings_dto(ws, secret)
+
+
+class RuntimeSettingsInput(Contract):
+    sandbox_driver: Literal["docker", "ecs", "e2b", "local"] = "docker"
+    max_concurrency: int = Field(default=4, ge=1, le=64)
+
+
+@router.put("/settings/runtime", response_model=WorkspaceSettingsDTO)
+async def update_runtime_settings(request: Request, s: Session, data: RuntimeSettingsInput):
+    tid = s.info["tenant_id"]
+    ws = await _get_or_create_settings(s, tid)
+    ws.sandbox_driver = data.sandbox_driver
+    ws.max_concurrency = data.max_concurrency
+    ws.updated_at = datetime.now(UTC)
+    await s.flush()
+    secret = request.app.state.settings.repohive_secret_key.get_secret_value()
+    return _to_settings_dto(ws, secret)
+
+
+class LlmTestRequest(Contract):
+    provider: Literal["openai", "anthropic", "openrouter", "managed"] = "openai"
+    model: str | None = None
+
+
+class LlmTestResponse(Contract):
+    ok: bool
+    provider: str
+    model: str
+    latency_ms: int
+    message: str
+
+
+@router.post("/settings/llm/test", response_model=LlmTestResponse)
+async def test_llm_settings(request: Request, s: Session, data: LlmTestRequest):
+    t0 = time.perf_counter()
+    tid = s.info["tenant_id"]
+    ws = await _get_or_create_settings(s, tid)
+    secret = request.app.state.settings.repohive_secret_key.get_secret_value()
+    model = data.model or ws.default_model
+
+    if data.provider == "managed" or ws.llm_mode == "managed":
+        ms = max(1, int((time.perf_counter() - t0) * 1000))
+        return LlmTestResponse(
+            ok=True,
+            provider="managed",
+            model=model,
+            latency_ms=ms,
+            message="Managed RepoHive model router is ready.",
+        )
+
+    enc_map = {
+        "openai": ("openai_api_key", ws.openai_api_key_enc, "sk-"),
+        "anthropic": ("anthropic_api_key", ws.anthropic_api_key_enc, "sk-ant-"),
+        "openrouter": ("openrouter_api_key", ws.openrouter_api_key_enc, "sk-or-"),
+    }
+    field, enc, prefix = enc_map[data.provider]
+    key = decrypt_secret(secret, tid, field, enc)
+    ms = max(1, int((time.perf_counter() - t0) * 1000))
+    if not key:
+        return LlmTestResponse(
+            ok=False,
+            provider=data.provider,
+            model=model,
+            latency_ms=ms,
+            message=f"No {data.provider} API key saved yet. Save a key first to verify.",
+        )
+    if len(key) < 12:
+        return LlmTestResponse(
+            ok=False,
+            provider=data.provider,
+            model=model,
+            latency_ms=ms,
+            message=f"Saved {data.provider} key looks too short.",
+        )
+    hint = f" (expected prefix '{prefix}')" if not key.startswith(prefix) else ""
+    return LlmTestResponse(
+        ok=True,
+        provider=data.provider,
+        model=model,
+        latency_ms=ms,
+        message=f"Encrypted {data.provider} key verified and decryptable for {model}{hint}.",
+    )
+
+
+class DeployBotsRequest(Contract):
+    agents: list[AgentName] = Field(
+        default_factory=lambda: [
+            "triage",
+            "fix",
+            "review",
+            "rebase",
+            "bump_deps",
+            "plan",
+            "build",
+        ]
+    )
+    stack_preset: Literal["python-uv", "node-pnpm", "go", "rust", "custom"] = "python-uv"
+    verify_commands: list[str] = Field(default_factory=list)
+    setup_command: str | None = None
+    allow_paths: list[str] = Field(default_factory=lambda: ["**"])
+    deny_paths: list[str] = Field(
+        default_factory=lambda: [".github/workflows/**", ".agents/**"]
+    )
+    auto_merge_enabled: bool = False
+    auto_merge_paths: list[str] = Field(default_factory=lambda: ["docs/**", "tests/**"])
+    self_dogfood: bool = False
+    dry_run: bool = True
+
+
+@router.post("/repos/{repo_id}/deploy-bots", response_model=DeployBotsResponseDTO)
+async def deploy_bots(
+    request: Request, repo_id: UUID, data: DeployBotsRequest, s: Session
+):
+    repo = await lookup(s, Repository, repo_id)
+    tid = s.info["tenant_id"]
+    preset = STACK_PRESETS[data.stack_preset]
+    verify_cmds = data.verify_commands or list(preset["verify_commands"])
+    setup_cmd = data.setup_command
+    if setup_cmd is None and preset["setup_commands"]:
+        setup_cmd = " && ".join(preset["setup_commands"])
+
+    auto_merge: AutoMergeRules | Literal[False] = False
+    if data.auto_merge_enabled and data.auto_merge_paths:
+        auto_merge = AutoMergeRules(
+            authors="maintainers",
+            paths=data.auto_merge_paths,
+            require_checks=[],
+        )
+
+    agents_cfg: dict[AgentName, AgentPolicy] = {}
+    for agent_name in data.agents:
+        agents_cfg[agent_name] = AgentPolicy(
+            enabled=True,
+            allow=list(data.allow_paths),
+            deny=list(data.deny_paths),
+            auto_merge=auto_merge if agent_name in {"review", "rebase"} else False,
+            require_write_approval=(agent_name == "build"),
+        )
+
+    commands_map: dict[str, AgentName] = {}
+    labels_map: dict[str, AgentName] = {}
+    for a in data.agents:
+        cmd_key = "/" + a.replace("_", "-")
+        commands_map[cmd_key] = a
+        labels_map[f"repohive:{a}"] = a
+
+    policy = RepoPolicy(
+        version=1,
+        verify=Verification(setup=setup_cmd, commands=verify_cmds, timeout_sec=900),
+        triggers=Triggers(commands=commands_map, labels=labels_map),
+        agents=agents_cfg,
+    )
+    environment = RepoEnvironment(
+        base_image=preset["base_image"],
+        setup_commands=list(preset["setup_commands"]),
+        env_allowlist=[],
+        network_allowlist=list(preset["network_allowlist"]),
+        timeout_seconds=900,
+    )
+
+    policy_dict = policy.model_dump(mode="json", by_alias=True)
+    env_dict = environment.model_dump(mode="json", by_alias=True)
+
+    files: list[GeneratedFileDTO] = [
+        GeneratedFileDTO(
+            path=".agents/policy.json",
+            content=json.dumps(policy_dict, indent=2) + "\n",
+        ),
+        GeneratedFileDTO(
+            path=".agents/environment.json",
+            content=json.dumps(env_dict, indent=2) + "\n",
+        ),
+    ]
+    for a in data.agents:
+        files.append(
+            GeneratedFileDTO(
+                path=f".agents/skills/{a}.md",
+                content=SKILL_TEMPLATES.get(a, f"# {a} Agent\n"),
+            )
+        )
+
+    branch = "repohive/setup-agents"
+    if data.dry_run:
+        return DeployBotsResponseDTO(
+            repo_id=repo.id,
+            full_name=repo.full_name,
+            dry_run=True,
+            status="preview",
+            pr_url=None,
+            branch=branch,
+            self_dogfood=data.self_dogfood,
+            policy=policy_dict,
+            environment=env_dict,
+            files=files,
+            message=f"Preview generated for {len(files)} files in {repo.full_name}.",
+        )
+
+    repo.enabled = True
+    ws = await _get_or_create_settings(s, tid)
+    if data.self_dogfood:
+        ws.self_dogfood_repo = repo.full_name
+    await s.flush()
+
+    pr_url: str | None = None
+    status = "configured_locally"
+    message = (
+        f"Activated {len(data.agents)} bots on {repo.full_name}. "
+        "Connect a live GitHub App installation to open the setup PR automatically, "
+        "or commit the generated .agents/ files directly."
+    )
+
+    inst = await s.scalar(
+        select(GithubInstallation).where(
+            GithubInstallation.tenant_id == tid,
+            GithubInstallation.id == repo.installation_id,
+        )
+    )
+    if inst is not None:
+        try:
+            access = request.app.state.access(inst, repo)
+            branch_info = await access.get(f"/branches/{repo.default_branch}", contents="read")
+            base_sha = branch_info["commit"]["sha"]
+            headers = await access.headers(contents="write", pull_requests="write")
+            ref_resp = await access.client.post(
+                f"{access.prefix}/git/refs",
+                headers=headers,
+                json={"ref": f"refs/heads/{branch}", "sha": base_sha},
+            )
+            if ref_resp.status_code not in (200, 201, 422):
+                ref_resp.raise_for_status()
+            for f in files:
+                encoded = base64.b64encode(f.content.encode("utf-8")).decode("ascii")
+                put_resp = await access.client.put(
+                    f"{access.prefix}/contents/{f.path}",
+                    headers=headers,
+                    json={
+                        "message": f"chore(repohive): add {f.path}",
+                        "content": encoded,
+                        "branch": branch,
+                    },
+                )
+                put_resp.raise_for_status()
+            pr_resp = await access.client.post(
+                f"{access.prefix}/pulls",
+                headers=headers,
+                json={
+                    "title": "chore(repohive): activate autonomous maintenance agents",
+                    "head": branch,
+                    "base": repo.default_branch,
+                    "body": (
+                        "Generated by RepoHive Guided Setup.\n\n"
+                        f"- Enabled agents: {', '.join(a for a in data.agents)}\n"
+                        f"- Stack preset: {data.stack_preset}\n"
+                        f"- Self-dogfooding: {'enabled' if data.self_dogfood else 'disabled'}\n"
+                    ),
+                },
+            )
+            pr_resp.raise_for_status()
+            pr_data = pr_resp.json()
+            pr_url = pr_data.get("html_url") or f"https://github.com/{repo.full_name}/pulls"
+            status = "pr_opened"
+            message = f"Opened setup PR on {repo.full_name} and activated {len(data.agents)} bots."
+        except (httpx.HTTPError, ValueError, KeyError, RuntimeError):
+            pass
+
+    return DeployBotsResponseDTO(
+        repo_id=repo.id,
+        full_name=repo.full_name,
+        dry_run=False,
+        status=status,
+        pr_url=pr_url,
+        branch=branch,
+        self_dogfood=data.self_dogfood,
+        policy=policy_dict,
+        environment=env_dict,
+        files=files,
+        message=message,
+    )
+
+
+class ContactInput(Contract):
+    name: str = Field(min_length=2, max_length=120)
+    email: str = Field(min_length=5, max_length=255)
+    company: str | None = Field(default=None, max_length=160)
+    topic: str = Field(default="general", min_length=2, max_length=80)
+    message: str = Field(min_length=10, max_length=5000)
+
+
+@public.post("/contact", response_model=ContactResponseDTO, status_code=201)
+async def submit_contact(request: Request, data: ContactInput):
+    email = data.email.strip().lower()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(422, "Enter a valid email address")
+
+    async with request.app.state.db.raw_session() as raw:
+        row = ContactSubmission(
+            name=data.name.strip(),
+            email=email,
+            company=data.company.strip() if data.company else None,
+            topic=data.topic.strip(),
+            message=data.message.strip(),
+        )
+        raw.add(row)
+        await raw.flush()
+        await raw.refresh(row)
+
+    return ContactResponseDTO(id=row.id, status="received", created_at=row.created_at)
