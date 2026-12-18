@@ -66,7 +66,7 @@ jobs:
             "content": {
               "source": {
                 "sourceType": "TEXT",
-                "text": "set -euo pipefail\ncd /opt/repohive/core\ngit fetch origin main\ngit reset --hard origin/main\nDOCKER=docker; docker info >/dev/null 2>&1 || DOCKER='sudo docker'\n$DOCKER compose -f docker-compose.prod.yml up -d --build api worker\n$DOCKER compose -f docker-compose.prod.yml exec -T api alembic upgrade head\n"
+                "text": "set -euo pipefail\ncd /opt/repohive/core\ngit fetch origin main\ngit reset --hard origin/main\nDOCKER=docker; docker info >/dev/null 2>&1 || DOCKER='sudo docker'\nFILES='-f docker-compose.prod.yml'; [ -f docker-compose.override.yml ] && FILES=\"$FILES -f docker-compose.override.yml\"\n$DOCKER compose $FILES up -d --build api worker\n$DOCKER compose $FILES run --rm --no-deps api alembic -c packages/db/alembic.ini upgrade head\n"
               },
               "output": {
                 "outputType": "TEXT"
