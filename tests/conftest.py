@@ -170,7 +170,6 @@ async def platform(tmp_path):
             ApiSettings(
                 database_url=f"sqlite+aiosqlite:///{tmp_path}/test.db",
                 temporal_host=None,
-                github_webhook_secret="test-secret",
                 api_bearer_token="test-token",
                 self_hosted=False,
                 stripe_api_key="test",
@@ -186,4 +185,9 @@ async def platform(tmp_path):
                 headers={"Authorization": "Bearer test-token"},
             ) as api,
         ):
+            r = await api.put(
+                "/api/v1/settings/github",
+                json={"github_webhook_secret": "test-secret"},
+            )
+            assert r.status_code == 200
             yield Platform(app, api, gh, access, starter)

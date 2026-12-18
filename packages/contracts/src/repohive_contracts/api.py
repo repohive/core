@@ -109,6 +109,14 @@ class SetupStepDTO(Contract):
     detail: str
 
 
+class SetupItemDTO(Contract):
+    key: str
+    label: str
+    configured: bool
+    detail: str
+    href: str
+
+
 class SetupStatusDTO(Contract):
     github_connected: bool
     github_app_slug: str | None = None
@@ -120,6 +128,7 @@ class SetupStatusDTO(Contract):
     self_dogfood_repo: str | None = None
     completed: bool
     steps: list[SetupStepDTO]
+    items: list[SetupItemDTO] = []
 
 
 class AuthResponseDTO(Contract):

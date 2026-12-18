@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -12,6 +12,8 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import jwt
 from repohive_contracts.checkout import CloneGrant
+
+type CredentialsResolver = Callable[[], Awaitable[tuple[str, str] | None]]
 
 
 def app_jwt(app_id: str, private_key: str) -> str:
@@ -37,10 +39,34 @@ class InstallationToken:
 
 
 class InstallationTokens:
-    def __init__(self, client: httpx.AsyncClient, app_id: str, private_key: str) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        app_id: str = "",
+        private_key: str = "",
+        *,
+        credentials_resolver: CredentialsResolver | None = None,
+    ) -> None:
         self.client, self.app_id, self._key = client, app_id, private_key
+        self._credentials_resolver = credentials_resolver
         self._cache: dict[tuple[int, int, tuple], InstallationToken] = {}
         self._lock = asyncio.Lock()
+
+    async def _resolve_credentials(self) -> tuple[str, str]:
+        if self._credentials_resolver is not None:
+            creds = await self._credentials_resolver()
+            if not creds or not creds[0] or not creds[1]:
+                raise RuntimeError(
+                    "GitHub App is not configured for this workspace. "
+                    "Configure it in Dashboard -> Settings -> GitHub App."
+                )
+            return creds
+        if not self.app_id or not self._key:
+            raise RuntimeError(
+                "GitHub App is not configured for this workspace. "
+                "Configure it in Dashboard -> Settings -> GitHub App."
+            )
+        return self.app_id, self._key
 
     async def get(
         self, installation_id: int, repository_id: int, permissions: dict[str, str]
@@ -53,9 +79,10 @@ class InstallationTokens:
             token = self._cache.get(key)
             if token and token.expires_at > datetime.now(UTC) + timedelta(minutes=2):
                 return token
+            app_id, private_key = await self._resolve_credentials()
             response = await self.client.post(
                 f"/app/installations/{installation_id}/access_tokens",
-                headers={"Authorization": f"Bearer {app_jwt(self.app_id, self._key)}"},
+                headers={"Authorization": f"Bearer {app_jwt(app_id, private_key)}"},
                 json={"repository_ids": [repository_id], "permissions": permissions},
             )
             response.raise_for_status()
@@ -71,9 +98,10 @@ class InstallationTokens:
         self, installation_id: int, repository_id: int, full_name: str
     ) -> AsyncGenerator[CloneGrant, None]:
         # Clone grants are single-use. Revoke the underlying installation token even on failure.
+        app_id, private_key = await self._resolve_credentials()
         response = await self.client.post(
             f"/app/installations/{installation_id}/access_tokens",
-            headers={"Authorization": f"Bearer {app_jwt(self.app_id, self._key)}"},
+            headers={"Authorization": f"Bearer {app_jwt(app_id, private_key)}"},
             json={"repository_ids": [repository_id], "permissions": {"contents": "read"}},
         )
         response.raise_for_status()

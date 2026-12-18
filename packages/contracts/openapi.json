@@ -2442,6 +2442,40 @@
         "title": "RuntimeSettingsInput",
         "type": "object"
       },
+      "SetupItemDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "configured": {
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "href": {
+            "title": "Href",
+            "type": "string"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "label",
+          "configured",
+          "detail",
+          "href"
+        ],
+        "title": "SetupItemDTO",
+        "type": "object"
+      },
       "SetupStatusDTO": {
         "additionalProperties": false,
         "properties": {
@@ -2463,6 +2497,14 @@
           "github_connected": {
             "title": "Github Connected",
             "type": "boolean"
+          },
+          "items": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/SetupItemDTO"
+            },
+            "title": "Items",
+            "type": "array"
           },
           "llm_configured": {
             "title": "Llm Configured",

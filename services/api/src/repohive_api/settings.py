@@ -10,12 +10,8 @@ class ApiSettings(BaseSettings):
     temporal_host: str | None = "localhost:7233"
     temporal_namespace: str = "default"
     temporal_task_queue: str = "repohive"
-    github_app_id: str = ""
-    github_app_slug: str = "repohive"
-    github_private_key_pem: SecretStr = SecretStr("")
-    github_webhook_secret: SecretStr = SecretStr("")
     github_oauth_client_id: str = ""
-    github_oauth_client_secret: SecretStr = ""
+    github_oauth_client_secret: str = ""
     stripe_api_key: SecretStr = SecretStr("")
     stripe_webhook_secret: SecretStr = SecretStr("")
     stripe_prices: dict[Plan, str] = {}

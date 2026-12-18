@@ -12,6 +12,7 @@ from pydantic import Field
 from repohive_contracts import (
     AuthResponseDTO,
     Mode,
+    SetupItemDTO,
     SetupStatusDTO,
     SetupStepDTO,
     TenantDTO,
@@ -20,6 +21,7 @@ from repohive_contracts import (
 from repohive_contracts.core import Contract
 from repohive_db import (
     GithubInstallation,
+    ProviderKey,
     Repository,
     Tenant,
     TenantMembership,
@@ -92,18 +94,22 @@ async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
         or 0
     )
 
+    provider_key_count = (
+        await s.scalar(
+            select(func.count()).select_from(ProviderKey).where(ProviderKey.tenant_id == tid)
+        )
+        or 0
+    )
+
     github_connected = bool(
-        install_count > 0
-        or (ws and ws.github_app_id and ws.github_private_key_enc)
-        or (settings.github_app_id and settings.github_private_key_pem.get_secret_value())
+        install_count > 0 or (ws and ws.github_app_id and ws.github_private_key_enc)
     )
-    github_app_slug = (ws.github_app_slug if ws and ws.github_app_slug else None) or (
-        settings.github_app_slug or None
-    )
+    github_app_slug = ws.github_app_slug if ws and ws.github_app_slug else None
 
     llm_mode = ws.llm_mode if ws else "byok"
     llm_configured = bool(
         llm_mode == "managed"
+        or provider_key_count > 0
         or (
             ws
             and (
@@ -162,6 +168,45 @@ async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
             ),
         ),
     ]
+    items = [
+        SetupItemDTO(
+            key="github_app",
+            label="GitHub App",
+            configured=github_connected,
+            detail=(
+                f"Connected ({github_app_slug})"
+                if github_connected and github_app_slug
+                else ("Connected" if github_connected else "Not configured")
+            ),
+            href="/dashboard/settings?tab=github",
+        ),
+        SetupItemDTO(
+            key="llm_provider",
+            label="LLM Provider",
+            configured=llm_configured,
+            detail=(
+                "Managed cloud"
+                if llm_mode == "managed"
+                else (
+                    ws.default_model
+                    if llm_configured and ws
+                    else "Not configured"
+                )
+            ),
+            href="/dashboard/settings?tab=llm",
+        ),
+        SetupItemDTO(
+            key="repositories",
+            label="Repositories",
+            configured=repos_activated > 0,
+            detail=(
+                f"{repos_activated} active"
+                if repos_activated > 0
+                else "Not configured"
+            ),
+            href="/dashboard/repos",
+        ),
+    ]
     return SetupStatusDTO(
         github_connected=github_connected,
         github_app_slug=github_app_slug,
@@ -173,6 +218,7 @@ async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
         self_dogfood_repo=self_dogfood_repo,
         completed=github_connected and llm_configured and repos_activated > 0,
         steps=steps,
+        items=items,
     )
 
 

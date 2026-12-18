@@ -204,7 +204,7 @@ async def github_manifest_callback(
     payload = resp.json()
 
     app_id = str(payload["id"])
-    slug = payload.get("slug") or settings.github_app_slug
+    slug = payload.get("slug") or "repohive"
     pem = payload.get("pem", "")
     webhook_secret = payload.get("webhook_secret", "")
 

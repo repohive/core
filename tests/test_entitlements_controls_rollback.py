@@ -17,7 +17,6 @@ async def _make_app(tmp_path, *, env: str = "development", self_hosted: bool = F
         ApiSettings(
             database_url=f"sqlite+aiosqlite:///{tmp_path}/cp.db",
             temporal_host=None,
-            github_webhook_secret="test-secret",
             dashboard_url="http://localhost:3000",
             api_public_url="http://localhost:8000",
             self_hosted=self_hosted,

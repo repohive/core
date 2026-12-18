@@ -1,7 +1,7 @@
 from typing import Literal
 
-from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class WorkerSettings(BaseSettings):
@@ -15,10 +15,11 @@ class WorkerSettings(BaseSettings):
     ecs_cluster: str = ""
     ecs_subnets: list[str] = []
     ecs_security_group: str = ""
-    github_app_id: str = ""
-    github_private_key_pem: SecretStr = SecretStr("")
-    litellm_models: list[str] = Field(default_factory=lambda: ["openai/gpt-4o-mini"], min_length=1)
+    repohive_secret_key: SecretStr = SecretStr(
+        "dev-insecure-repohive-secret-key-change-in-production"
+    )
     provider_wrapping_keys: dict[str, SecretStr] = {}
     provider_key_version: str = "1"
     self_hosted: bool = False
     otlp_endpoint: str | None = None
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")

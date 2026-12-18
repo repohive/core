@@ -13,7 +13,6 @@ async def _make_app(tmp_path, *, github_http=None, repo_access=None):
         ApiSettings(
             database_url=f"sqlite+aiosqlite:///{tmp_path}/auth.db",
             temporal_host=None,
-            github_webhook_secret="test-secret",
             dashboard_url="http://localhost:3000",
             api_public_url="http://localhost:8000",
             self_hosted=True,
@@ -283,3 +282,143 @@ async def test_public_contact_endpoint_and_oauth_notice(tmp_path):
         oauth = await client.get("/api/v1/auth/github/start")
         assert oauth.status_code == 503
         assert "GITHUB_OAUTH_CLIENT_ID" in oauth.json()["detail"]
+
+
+async def test_user_configurable_keys_ignore_env_and_flip_setup_status(tmp_path, monkeypatch):
+    import hashlib
+    import hmac
+
+    import pytest
+    from pydantic import BaseModel
+    from repohive_llm import LLMRouter
+    from repohive_worker.settings import WorkerSettings
+
+    # Confirm user-configurable fields are absent from server/worker settings schemas
+    for removed in (
+        "github_app_id",
+        "github_app_slug",
+        "github_private_key_pem",
+        "github_webhook_secret",
+    ):
+        assert removed not in ApiSettings.model_fields
+    for removed in ("github_app_id", "github_private_key_pem", "litellm_models"):
+        assert removed not in WorkerSettings.model_fields
+
+    # Even if env vars are set in the process environment, setup status must remain unconfigured
+    monkeypatch.setenv("GITHUB_APP_ID", "12345")
+    monkeypatch.setenv("GITHUB_APP_SLUG", "env-slug")
+    monkeypatch.setenv("GITHUB_PRIVATE_KEY_PEM", "-----BEGIN RSA PRIVATE KEY-----\nENV\n-----END RSA PRIVATE KEY-----")
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "env-webhook-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-should-be-ignored")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-should-be-ignored")
+
+    # LLMRouter with require_resolver=True must NOT fall back to OPENAI_API_KEY in env
+    class _Out(BaseModel):
+        answer: str
+
+    async def _empty_resolver(_tid, _provider):
+        return None
+
+    router = LLMRouter(
+        ["openai/gpt-4o-mini"],
+        key_resolver=_empty_resolver,
+        require_resolver=True,
+    )
+    from uuid import uuid4
+
+    with pytest.raises(RuntimeError, match="No LLM provider API key is configured"):
+        await router.complete(
+            uuid4(),
+            [{"role": "user", "content": "hi"}],
+            _Out,
+            byok=False,
+        )
+
+    app = await _make_app(tmp_path)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://test", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        signup = await client.post(
+            "/api/v1/auth/signup",
+            json={
+                "email": "uionly@example.com",
+                "password": "password1234",
+                "name": "UI Only",
+                "workspace_name": "UI Workspace",
+            },
+        )
+        assert signup.status_code == 201
+
+        # 1. Initially all items are unconfigured despite env vars
+        st = (await client.get("/api/v1/setup/status")).json()
+        assert st["github_connected"] is False
+        assert st["github_app_slug"] is None
+        assert st["llm_configured"] is False
+        items = {item["key"]: item for item in st["items"]}
+        assert items["github_app"]["configured"] is False
+        assert items["github_app"]["href"] == "/dashboard/settings?tab=github"
+        assert items["llm_provider"]["configured"] is False
+        assert items["llm_provider"]["href"] == "/dashboard/settings?tab=llm"
+        assert items["repositories"]["configured"] is False
+        assert items["repositories"]["href"] == "/dashboard/repos"
+
+        # 2. Webhook signed with env secret is rejected (401)
+        payload = b'{"action":"opened"}'
+        env_sig = "sha256=" + hmac.new(b"env-webhook-secret", payload, hashlib.sha256).hexdigest()
+        wh_fail = await client.post(
+            "/webhooks/github",
+            content=payload,
+            headers={
+                "X-Hub-Signature-256": env_sig,
+                "X-GitHub-Delivery": "d-env-1",
+                "X-GitHub-Event": "issues",
+            },
+        )
+        assert wh_fail.status_code == 401
+
+        # 3. Configure GitHub App in UI -> github_app flips to configured=True & DB webhook secret works
+        gh_res = await client.put(
+            "/api/v1/settings/github",
+            json={
+                "github_app_id": "555111",
+                "github_app_slug": "ui-bot",
+                "github_private_key_pem": "-----BEGIN RSA PRIVATE KEY-----\nUIKEY\n-----END RSA PRIVATE KEY-----",
+                "github_webhook_secret": "ui-webhook-secret",
+            },
+        )
+        assert gh_res.status_code == 200
+        st2 = (await client.get("/api/v1/setup/status")).json()
+        items2 = {item["key"]: item for item in st2["items"]}
+        assert items2["github_app"]["configured"] is True
+        assert "ui-bot" in items2["github_app"]["detail"]
+        assert items2["llm_provider"]["configured"] is False
+
+        # Webhook signed with DB-stored UI secret passes signature check (reaches 422 payload validation)
+        ui_sig = "sha256=" + hmac.new(b"ui-webhook-secret", payload, hashlib.sha256).hexdigest()
+        wh_ok = await client.post(
+            "/webhooks/github",
+            content=payload,
+            headers={
+                "X-Hub-Signature-256": ui_sig,
+                "X-GitHub-Delivery": "d-ui-1",
+                "X-GitHub-Event": "issues",
+            },
+        )
+        assert wh_ok.status_code == 422
+
+        # 4. Configure LLM key in UI -> llm_provider flips to configured=True
+        llm_res = await client.put(
+            "/api/v1/settings/llm",
+            json={
+                "llm_mode": "byok",
+                "default_model": "openai/gpt-4o-mini",
+                "openai_api_key": "sk-ui-configured-1234567890",
+            },
+        )
+        assert llm_res.status_code == 200
+        st3 = (await client.get("/api/v1/setup/status")).json()
+        items3 = {item["key"]: item for item in st3["items"]}
+        assert items3["github_app"]["configured"] is True
+        assert items3["llm_provider"]["configured"] is True
+        assert items3["llm_provider"]["detail"] == "openai/gpt-4o-mini"

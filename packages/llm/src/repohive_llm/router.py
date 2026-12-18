@@ -14,6 +14,7 @@ from pydantic import BaseModel, SecretStr
 type ToolSchema = ChatCompletionToolParam
 type Messages = list[dict[str, Any]]
 type KeyResolver = Callable[[UUID, str], Awaitable[SecretStr | None]]
+type ModelResolver = Callable[[UUID], Awaitable[Sequence[str]]]
 
 
 class TokenBudgetExceeded(RuntimeError):
@@ -56,6 +57,8 @@ class LLMRouter:
         models: Sequence[str],
         *,
         key_resolver: KeyResolver | None = None,
+        model_resolver: ModelResolver | None = None,
+        require_resolver: bool = False,
         prices_per_million: dict[str, tuple[Decimal, Decimal]] | None = None,
         completion: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
@@ -63,6 +66,8 @@ class LLMRouter:
             raise ValueError("At least one deployment-approved model is required")
         self.models = tuple(models)
         self.resolve_key = key_resolver
+        self.resolve_models = model_resolver
+        self.require_resolver = require_resolver
         self.prices = prices_per_million or {}
         self._completion = completion or litellm.acompletion
 
@@ -93,19 +98,27 @@ class LLMRouter:
                 "content": f"Return your final answer as JSON matching {schema_json}",
             },
         ]
-        if preferred_model and preferred_model not in self.models:
+        configured_models = self.models
+        if self.resolve_models is not None:
+            resolved = tuple(m for m in await self.resolve_models(tenant_id) if m)
+            if resolved:
+                configured_models = resolved
+        if preferred_model and preferred_model not in configured_models:
             raise ValueError("Policy model is not configured in the router")
-        models = tuple(dict.fromkeys([preferred_model or self.models[0], *self.models]))
+        models = tuple(dict.fromkeys([preferred_model or configured_models[0], *configured_models]))
+        must_resolve_key = byok or self.require_resolver
         last_error: Exception | None = None
+        resolved_any_key = False
         for model in models:
             key = None
-            if byok:
+            if must_resolve_key:
                 if self.resolve_key is None:
                     raise ValueError("BYOK resolver required")
                 provider = litellm.get_llm_provider(model)[1]
                 key = await self.resolve_key(tenant_id, provider)
                 if key is None or not key.get_secret_value():
                     continue
+                resolved_any_key = True
             for attempt in range(2):
                 prompt = litellm.token_counter(model=model, messages=history, tools=tools)
                 remaining = token_budget - (
@@ -190,4 +203,9 @@ class LLMRouter:
                     calls,
                     {k: msg[k] for k in ("role", "content", "tool_calls") if k in msg},
                 )
+        if must_resolve_key and not resolved_any_key and last_error is None:
+            raise RuntimeError(
+                "No LLM provider API key is configured for this workspace. "
+                "Add an OpenAI, Anthropic, or OpenRouter key in Dashboard -> Settings -> LLM."
+            )
         raise RuntimeError("No configured model returned a valid response") from last_error

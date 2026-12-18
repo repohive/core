@@ -16,16 +16,17 @@ from repohive_contracts import (
     RepoPolicy,
 )
 from repohive_contracts.core import Contract
-from repohive_db import AgentRun, GithubInstallation, Repository, WebhookDelivery
+from repohive_db import AgentRun, GithubInstallation, Repository, WebhookDelivery, WorkspaceSettings
 from repohive_github import GitHubBaseReader, verify_signature
 from repohive_policy import authorize_trigger
 from repohive_policy.loader import commit_sha
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .runs import dispatch, queue_run
 from .runtime import scoped
+from .security import decrypt_secret
 
 router = APIRouter()
 
@@ -198,15 +199,30 @@ async def github(
 ):
     body = await request.body()
     settings = request.app.state.settings
-    if not verify_signature(
-        settings.github_webhook_secret.get_secret_value().encode(), body, x_hub_signature_256
-    ):
+    secret_key = settings.repohive_secret_key.get_secret_value()
+    tid: UUID | None = None
+    if x_hub_signature_256:
+        async with request.app.state.db.raw_session() as raw:
+            rows = (
+                await raw.scalars(
+                    select(WorkspaceSettings).where(
+                        WorkspaceSettings.github_webhook_secret_enc.is_not(None)
+                    )
+                )
+            ).all()
+        for ws in rows:
+            wh_secret = decrypt_secret(
+                secret_key, ws.tenant_id, "github_webhook_secret", ws.github_webhook_secret_enc
+            )
+            if wh_secret and verify_signature(wh_secret.encode(), body, x_hub_signature_256):
+                tid = ws.tenant_id
+                break
+    if tid is None:
         raise HTTPException(401, "Invalid GitHub signature")
     if not x_github_delivery or not x_github_event:
         raise HTTPException(400, "Missing delivery or event header")
     run_id = None
     rejection = None
-    tid = settings.default_tenant_id
     async with request.app.state.db.tenant_session(tid) as s:
         insert = pg_insert if s.get_bind().dialect.name == "postgresql" else sqlite_insert
         delivery_id = await s.scalar(
