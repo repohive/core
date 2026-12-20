@@ -70,21 +70,33 @@ async def queue_run(
     return run
 
 
-async def dispatch(request: Request, run_id: UUID) -> bool:
+async def dispatch(request: Request, run_id: UUID, tenant_id: UUID) -> bool:
+    """Start the workflow for a committed run, in the tenant that owns it.
+
+    Returns False when the workflow could not be started; the run stays pending and
+    ``dispatch_pending`` retries it later.
+    """
     state = request.app.state
-    tid = state.settings.default_tenant_id
-    async with state.db.tenant_session(tid) as s:
+    async with state.db.tenant_session(tenant_id) as s:
         step = await s.scalar(
             scoped(s, RunStep)
             .where(RunStep.run_id == run_id, RunStep.seq == JournalSeq.DISPATCH)
             .with_for_update()
         )
+        if step is None:
+            # Nothing committed for this run in this tenant; never crash the caller.
+            structlog.get_logger().warning(
+                "workflow.dispatch.missing", run_id=str(run_id), tenant_id=str(tenant_id)
+            )
+            return False
         if step.output is not None:
             return True
         run = await s.scalar(scoped(s, AgentRun).where(AgentRun.id == run_id))
+        if run is None:
+            return False
         try:
             async with asyncio.timeout(10):
-                await state.starter.start(run.workflow_id, RunRef(tid, run.id))
+                await state.starter.start(run.workflow_id, RunRef(tenant_id, run.id))
         except Exception:
             structlog.get_logger().warning("workflow.dispatch.pending", run_id=str(run_id))
             return False

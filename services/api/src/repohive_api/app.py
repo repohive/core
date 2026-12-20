@@ -10,9 +10,10 @@ from fastapi.responses import JSONResponse
 from repohive_billing import StripeBillingService
 from repohive_contracts import Mode
 from repohive_contracts.workflow import JournalSeq
-from repohive_db import Base, Database, RunStep, Tenant, WorkspaceSettings
+from repohive_db import Base, Database, RunStep, Tenant, User, WorkspaceSettings
 from repohive_github import InstallationTokens, RepoAccess
 from repohive_observability import configure_logging, configure_telemetry, correlation
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -26,17 +27,29 @@ from .settings import ApiSettings
 
 
 async def dispatch_pending(app):
+    """Retry committed runs whose workflow start has not been confirmed, across all tenants."""
     request = Request({"type": "http", "app": app, "headers": []})
-    async with app.state.db.tenant_session(app.state.settings.default_tenant_id) as s:
-        ids = (
-            await s.scalars(
-                scoped(s, RunStep)
-                .where(RunStep.seq == JournalSeq.DISPATCH, RunStep.output.is_(None))
-                .with_only_columns(RunStep.run_id)
-            )
-        ).all()
-    for run_id in ids:
-        await dispatch(request, run_id)
+    pending: list[tuple] = []
+    async with app.state.db.raw_session() as raw:
+        tenants = set((await raw.scalars(select(Tenant.id))).all())
+        tenants.update((await raw.scalars(select(User.default_tenant_id))).all())
+    tenants.add(app.state.settings.default_tenant_id)
+    tenants.discard(None)
+    for tid in tenants:
+        async with app.state.db.tenant_session(tid) as s:
+            ids = (
+                await s.scalars(
+                    scoped(s, RunStep)
+                    .where(RunStep.seq == JournalSeq.DISPATCH, RunStep.output.is_(None))
+                    .with_only_columns(RunStep.run_id)
+                )
+            ).all()
+        pending.extend((run_id, tid) for run_id in ids)
+    for run_id, tid in pending:
+        try:
+            await dispatch(request, run_id, tid)
+        except Exception:
+            structlog.get_logger().exception("workflow.dispatch.retry_failed", run_id=str(run_id))
 
 
 async def recover_dispatches(app):

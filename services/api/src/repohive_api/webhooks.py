@@ -266,6 +266,6 @@ async def github(
             response = {"status": "ignored"}
     if rejection:
         raise rejection
-    if run_id and not await dispatch(request, run_id):
+    if run_id and not await dispatch(request, run_id, tid):
         raise HTTPException(503, "Workflow dispatch pending")
     return response

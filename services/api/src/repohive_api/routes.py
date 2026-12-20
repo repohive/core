@@ -228,7 +228,7 @@ async def manual_run(request: Request, data: ManualRun):
                 channel_id="approvals",
                 data={"route": "/dashboard/approvals", "run_id": str(run.id)},
             )
-    await dispatch(request, run.id)
+    await dispatch(request, run.id, run.tenant_id)
     return run
 
 
