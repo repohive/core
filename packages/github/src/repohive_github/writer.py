@@ -244,7 +244,10 @@ class GitHubWriteGate:
             pr["state"] != "open"
             or head["repo"]["id"] != self.access.repository_id
             or head["ref"] in {repo["default_branch"], pr["base"]["ref"]}
-            or pr["base"]["sha"] != self.reader.base_sha
+            or (await self.access.get("/branches/" + quote(pr["base"]["ref"], safe="")))["commit"][
+                "sha"
+            ]
+            != self.reader.base_sha
             or head["sha"] != expected_head
         ):
             raise PermissionError("PR is ineligible or changed during rebase")

@@ -183,7 +183,11 @@ async def manual_run(request: Request, data: ManualRun):
             pr = await access.get(f"/pulls/{data.pull_number}", pull_requests="read")
             if any((pr[k].get("repo") or {}).get("id") != repo.github_id for k in ("base", "head")):
                 raise HTTPException(403, "Unexpected PR repository")
-            reader = GitHubBaseReader(access, pr["base"]["sha"])
+            if data.agent == "rebase":
+                # pr.base.sha can lag behind the base branch tip; rebase onto the live tip.
+                reader = await GitHubBaseReader.at_branch(access, pr["base"]["ref"])
+            else:
+                reader = GitHubBaseReader(access, pr["base"]["sha"])
             head, branch = commit_sha(pr["head"]["sha"]), pr["base"]["ref"]
         else:
             reader = await GitHubBaseReader.at_branch(access, branch)

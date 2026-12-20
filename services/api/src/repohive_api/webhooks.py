@@ -19,6 +19,7 @@ from repohive_contracts.core import Contract
 from repohive_db import AgentRun, GithubInstallation, Repository, WebhookDelivery, WorkspaceSettings
 from repohive_github import GitHubBaseReader, verify_signature
 from repohive_policy import authorize_trigger
+from repohive_policy.gates import enabled
 from repohive_policy.loader import commit_sha
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -150,6 +151,12 @@ async def trigger(s, request, event_name, event, delivery):
     )
     if agent in {"review", "rebase"} and not pr:
         return None
+    if agent == "rebase" and pr:
+        # pr.base.sha is the base tip recorded when the PR last changed, not the
+        # current base branch tip, so pin the rebase target to the live branch.
+        reader = await GitHubBaseReader.at_branch(access, pr["base"]["ref"])
+        policy = RepoPolicy.model_validate_json(await reader.read(".agents/policy.json") or "{}")
+        enabled(policy, agent)
     # Signed repository metadata supersedes the installation's abbreviated repository list.
     repo.is_private, repo.default_branch = event.repository.private, event.repository.default_branch
     if pr is not None:
