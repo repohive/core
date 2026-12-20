@@ -298,23 +298,51 @@ class GitHubWriteGate:
         report = self.report
         if not isinstance(report, ReviewReport):
             raise PermissionError("Review report required")
+        endpoint = f"/pulls/{number}/reviews"
+        body = self.clean(report.summary)
+        comments = [
+            {
+                "path": safe_path(f.file),
+                "line": f.line,
+                "side": "RIGHT",
+                "body": self.clean(f.message),
+            }
+            for f in report.findings
+        ]
+        try:
+            return await self._write(
+                "POST",
+                endpoint,
+                "pull_requests",
+                {
+                    "commit_id": commit_sha(head_sha),
+                    "body": body,
+                    "event": report.verdict.upper(),
+                    "comments": comments,
+                },
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 422:
+                raise
+            self.log.warning("github.review.rejected", detail=exc.response.text[:300])
+        # GitHub rejects APPROVE/REQUEST_CHANGES on a pull request the app itself
+        # opened, and rejects inline comments anchored outside the diff. Fall back
+        # to a plain COMMENT review that still carries the verdict and findings.
+        lines = [f"**Verdict:** {report.verdict}", "", body]
+        if report.findings:
+            lines += ["", "**Findings:**"]
+            lines += [
+                f"- `{safe_path(f.file)}:{f.line}` ({f.severity}): {self.clean(f.message)}"
+                for f in report.findings
+            ]
         return await self._write(
             "POST",
-            f"/pulls/{number}/reviews",
+            endpoint,
             "pull_requests",
             {
                 "commit_id": commit_sha(head_sha),
-                "body": self.clean(report.summary),
-                "event": report.verdict.upper(),
-                "comments": [
-                    {
-                        "path": safe_path(f.file),
-                        "line": f.line,
-                        "side": "RIGHT",
-                        "body": self.clean(f.message),
-                    }
-                    for f in report.findings
-                ],
+                "body": "\n".join(lines),
+                "event": "COMMENT",
             },
         )
 
