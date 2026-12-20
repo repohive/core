@@ -8,7 +8,7 @@ from fastapi import HTTPException, Request
 from repohive_billing import UsageMeter, check_entitlements
 from repohive_contracts import AgentName, RunStatus
 from repohive_contracts.workflow import JournalSeq, RunRef
-from repohive_db import AgentRun, GithubInstallation, ProviderKey, RunStep, Tenant
+from repohive_db import AgentRun, GithubInstallation, RunStep, Tenant, tenant_has_byok
 from sqlalchemy import func, select
 
 from .runtime import scoped
@@ -40,7 +40,7 @@ async def queue_run(
             (await s.get(Tenant, tid)).plan,
             agent,
             private=repo.is_private,
-            byok=bool(await s.scalar(scoped(s, ProviderKey).limit(1))),
+            byok=await tenant_has_byok(s),
             active=active,
             sandbox_seconds=ceil(total.sandbox_seconds),
             managed_tokens=managed.tokens_in + managed.tokens_out,

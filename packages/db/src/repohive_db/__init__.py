@@ -1,3 +1,4 @@
+from .byok import tenant_has_byok
 from .models import (
     AgentRun,
     AuditLog,
@@ -53,5 +54,6 @@ __all__ = [
     "WorkspaceSettings",
     "WriteActionReceipt",
     "default_database",
+    "tenant_has_byok",
     "tenant_session",
 ]

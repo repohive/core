@@ -18,9 +18,9 @@ from repohive_db import (
     GithubInstallation,
     PlanBoard,
     PlanItem,
-    ProviderKey,
     Repository,
     RunStep,
+    tenant_has_byok,
 )
 from repohive_github import GitHubBaseReader, GitHubWriteGate, RepoAccess
 from repohive_llm import LLMRouter, Usage
@@ -112,7 +112,7 @@ class AgentActivities:
     @activity.defn
     async def fetch_base_policy(self, ref: RunRef) -> dict:
         async with self.db.tenant_session(ref.tenant_id) as s:
-            byok = bool(await s.scalar(scoped(s, ProviderKey).limit(1)))
+            byok = await tenant_has_byok(s)
             run = await admit_run(s, ref.run_id, byok=byok, is_self_hosted=self.self_hosted)
             access = await self._access(s, run)
             context = (await get_step(s, ref, JournalSeq.DISPATCH)).input
