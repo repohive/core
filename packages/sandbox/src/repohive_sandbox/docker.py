@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import shlex
-import tarfile
 from contextlib import AsyncExitStack
 from uuid import uuid4
 
@@ -42,7 +40,9 @@ class DockerSandboxDriver(IsolatedRunner):
     async def _start(self, config: RepoEnvironment, seconds: int) -> None:
         image = self.images.get(config.base_image)
         if image is None:
-            raise PermissionError(f"Base image {config.base_image!r} is not approved by the operator")
+            raise PermissionError(
+                f"Base image {config.base_image!r} is not approved by the operator"
+            )
         name = f"repohive-{uuid4()}"
         endpoints: dict[str, list[str]] = {}
         for host in config.network_allowlist:
@@ -101,23 +101,25 @@ class DockerSandboxDriver(IsolatedRunner):
         assert self.container
         async with asyncio.timeout(timeout):
             if data:
-                # The exec stream has no portable half-close. A regular file gives stdin a real EOF.
+                # Docker refuses put_archive on a read-only rootfs, even into the /tmp tmpfs.
+                # Stream stdin over the exec socket instead; ``head -c`` stops after exactly
+                # len(data) bytes, so no stdin half-close is needed.
                 name = f"input-{uuid4()}"
-                info = tarfile.TarInfo(name)
-                info.size, info.uid, info.gid, info.mode = len(data), 65532, 65532, 0o444
-                archive = io.BytesIO()
-                with tarfile.open(fileobj=archive, mode="w") as tar:
-                    tar.addfile(info, io.BytesIO(data))
-                await self.container.put_archive("/tmp", archive.getvalue())
-                command = f"exec 0</tmp/{name} && rm -- /tmp/{name} && " + shlex.join(
-                    ["sh", "-c", command]
+                command = (
+                    f"head -c {len(data)} > /tmp/{name} && exec 0</tmp/{name} && "
+                    f"rm -- /tmp/{name} && " + shlex.join(["sh", "-c", command])
                 )
             proc = await self.container.exec(
-                self.shell(command), user="65532:65532", workdir="/work"
+                self.shell(command),
+                stdin=bool(data),
+                user="65532:65532",
+                workdir="/work",
             )
             output = {1: bytearray(), 2: bytearray()}
             stream = proc.start(timeout=timeout)
             try:
+                if data:
+                    await stream.write_in(data)
                 while message := await stream.read_out():
                     buffer = output[message.stream]
                     buffer.extend(message.data)
