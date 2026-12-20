@@ -1,4 +1,26 @@
-# RepoHive Core
+<div align="center">
+  <picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+  <img alt="RepoHive — Autonomous multi-bot GitHub repository maintenance" src="assets/banner-light.svg" width="560" />
+</picture>
+  <h1>RepoHive Core</h1>
+  <p><strong>Autonomous maintenance engine, FastAPI control-plane API, Temporal workers, policy runtime, and Docker Compose stack.</strong></p>
+  <p>
+    <a href="https://platform.repohive.stashdev.com"><img alt="platform.repohive.stashdev.com" src="https://img.shields.io/badge/platform.repohive.stashdev.com-C23E1B?style=flat-square&logo=googlechrome&logoColor=F7F5F0" /></a>
+  <a href="https://github.com/repohive/core/actions"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/repohive/core/ci.yml?branch=main&style=flat-square&label=CI&labelColor=181816" /></a>
+  <a href="https://github.com/repohive/core/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-181816?style=flat-square&labelColor=181816" /></a>
+  <a href="https://github.com/apps/repohive"><img alt="RepoHive GitHub App" src="https://img.shields.io/badge/GitHub%20App-RepoHive-181816?style=flat-square&logo=github&logoColor=F7F5F0" /></a>
+  </p>
+  <p>
+    <a href="https://repohive.stashdev.com">Website</a> &nbsp;•&nbsp;
+    <a href="https://platform.repohive.stashdev.com">Platform</a> &nbsp;•&nbsp;
+    <a href="https://docs.repohive.stashdev.com">Docs</a> &nbsp;•&nbsp;
+    <a href="https://github.com/apps/repohive">GitHub App</a>
+  </p>
+</div>
+
+---
 
 **RepoHive** is a self-hosted & SaaS multi-bot engineering maintenance platform. A coordinated hive of 7 specialized autonomous bots (`triage`, `fix`, `review`, `rebase`, `bump_deps`, `plan`, `build`) continuously inspects issues, patches bugs, reviews PRs, rebases stale branches, and upgrades dependencies inside isolated sandboxes—while every GitHub write passes through a deterministic, policy-gated Trusted Write Gate.
 
