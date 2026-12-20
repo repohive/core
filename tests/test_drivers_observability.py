@@ -98,3 +98,31 @@ def test_structured_correlation_and_noop_telemetry(monkeypatch, capsys):
         assert not span.is_recording()
     telemetry.meter.create_counter("runs").add(1)
     telemetry.shutdown()
+
+
+async def test_docker_runs_offline_when_no_registry_proxy_is_configured(monkeypatch):
+    client = MagicMock()
+    container = AsyncMock()
+    client.networks.create = AsyncMock()
+    client.containers.create = AsyncMock(return_value=container)
+    client.close = AsyncMock()
+    monkeypatch.setattr("repohive_sandbox.docker.Docker", lambda: client)
+    runner = DockerSandboxDriver(images={"python:3.12-slim": "repohive/sandbox:latest"})
+    await runner.start(
+        RepoEnvironment(
+            base_image="python:3.12-slim",
+            network_allowlist=["pypi.org", "files.pythonhosted.org"],
+        )
+    )
+    client.networks.create.assert_not_awaited()
+    settings = client.containers.create.await_args.args[0]
+    assert settings["Image"] == "repohive/sandbox:latest"
+    assert settings["HostConfig"]["NetworkMode"] == "none"
+    await runner.stop()
+
+
+async def test_docker_rejects_base_image_not_approved_by_operator(monkeypatch):
+    monkeypatch.setattr("repohive_sandbox.docker.Docker", lambda: MagicMock())
+    runner = DockerSandboxDriver(images={"python:3.12-slim": "repohive/sandbox:latest"})
+    with pytest.raises(PermissionError, match="not approved"):
+        await runner.start(RepoEnvironment(base_image="evil:latest"))

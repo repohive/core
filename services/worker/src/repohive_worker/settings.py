@@ -10,7 +10,11 @@ class WorkerSettings(BaseSettings):
     temporal_namespace: str = "default"
     temporal_task_queue: str = "repohive"
     sandbox_driver: Literal["docker", "ecs", "e2b"] = "docker"
-    sandbox_images: dict[str, str] = {"python:3.12-slim": "python:3.12-bookworm"}
+    sandbox_images: dict[str, str] = {
+        "python:3.12-slim": "repohive/sandbox:latest",
+        "node:22-slim": "repohive/sandbox:latest",
+        "ubuntu:24.04": "repohive/sandbox:latest",
+    }
     registry_proxies: dict[str, str] = {}
     ecs_cluster: str = ""
     ecs_subnets: list[str] = []

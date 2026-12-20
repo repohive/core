@@ -31,8 +31,18 @@ class DockerSandboxDriver(IsolatedRunner):
         self.resources = AsyncExitStack()
         self.container: DockerContainer | None = None
 
+    async def start(self, environment: RepoEnvironment) -> None:
+        # Hosts the operator has not provisioned a registry proxy for simply get no network
+        # (the sandbox runs with NetworkMode "none"); never grant more than the operator allows.
+        allowed = [host for host in environment.network_allowlist if host in self.proxies]
+        if allowed != list(environment.network_allowlist):
+            environment = environment.model_copy(update={"network_allowlist": allowed})
+        await super().start(environment)
+
     async def _start(self, config: RepoEnvironment, seconds: int) -> None:
-        image = self.images[config.base_image]
+        image = self.images.get(config.base_image)
+        if image is None:
+            raise PermissionError(f"Base image {config.base_image!r} is not approved by the operator")
         name = f"repohive-{uuid4()}"
         endpoints: dict[str, list[str]] = {}
         for host in config.network_allowlist:
