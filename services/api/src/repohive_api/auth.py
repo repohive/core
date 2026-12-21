@@ -106,10 +106,8 @@ async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
     )
     github_app_slug = ws.github_app_slug if ws and ws.github_app_slug else None
 
-    llm_mode = ws.llm_mode if ws else "byok"
     llm_configured = bool(
-        llm_mode == "managed"
-        or provider_key_count > 0
+        provider_key_count > 0
         or (
             ws
             and (
@@ -138,13 +136,9 @@ async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
             label="Configure LLM Routing",
             done=llm_configured,
             detail=(
-                "Managed cloud routing active"
-                if llm_mode == "managed"
-                else (
-                    f"BYOK configured ({ws.default_model})"
-                    if llm_configured and ws
-                    else "Add an OpenAI, Anthropic, or OpenRouter key"
-                )
+                f"BYOK configured ({ws.default_model})"
+                if llm_configured and ws
+                else "Add an OpenAI, Anthropic, or OpenRouter key"
             ),
         ),
         SetupStepDTO(
@@ -185,13 +179,7 @@ async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
             label="LLM Provider",
             configured=llm_configured,
             detail=(
-                "Managed cloud"
-                if llm_mode == "managed"
-                else (
-                    ws.default_model
-                    if llm_configured and ws
-                    else "Not configured"
-                )
+                ws.default_model if llm_configured and ws else "Not configured"
             ),
             href="/dashboard/settings?tab=llm",
         ),
@@ -211,7 +199,7 @@ async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
         github_connected=github_connected,
         github_app_slug=github_app_slug,
         llm_configured=llm_configured,
-        llm_mode=llm_mode,
+        llm_mode="byok",
         repos_total=repos_total,
         repos_activated=repos_activated,
         self_dogfood_active=self_dogfood_active,

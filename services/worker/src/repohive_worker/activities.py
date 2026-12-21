@@ -245,7 +245,7 @@ class AgentActivities:
                             prompt_tokens=usage.prompt_tokens,
                             completion_tokens=usage.completion_tokens,
                             cost_usd=str(usage.cost_usd),
-                            source="byok" if byok else "managed",
+                            source="byok",
                         ),
                     },
                 )

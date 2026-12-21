@@ -105,7 +105,7 @@ def _to_settings_dto(ws: WorkspaceSettings, secret_key: str) -> WorkspaceSetting
         github_private_key_hint=mask_secret(gh_pem, is_pem=True),
         github_webhook_secret_configured=bool(gh_wh),
         github_webhook_secret_hint=mask_secret(gh_wh),
-        llm_mode=ws.llm_mode,
+        llm_mode="byok",
         default_model=ws.default_model,
         fallback_models=list(ws.fallback_models_json or []),
         openai_configured=bool(openai),
@@ -261,7 +261,8 @@ async def update_github_settings(request: Request, s: Session, data: GitHubSetti
 
 
 class LlmSettingsInput(Contract):
-    llm_mode: Literal["managed", "byok"] = "byok"
+    # Accepted for backwards compatibility with older consoles; RepoHive is BYOK-only.
+    llm_mode: str = "byok"
     default_model: str = Field(default="openai/gpt-4o-mini", min_length=2, max_length=120)
     fallback_models: list[str] = Field(default_factory=list)
     openai_api_key: str | None = None
@@ -274,7 +275,7 @@ async def update_llm_settings(request: Request, s: Session, data: LlmSettingsInp
     tid = s.info["tenant_id"]
     ws = await _get_or_create_settings(s, tid)
     secret = request.app.state.settings.repohive_secret_key.get_secret_value()
-    ws.llm_mode = data.llm_mode
+    ws.llm_mode = "byok"
     ws.default_model = data.default_model.strip()
     ws.fallback_models_json = [m.strip() for m in data.fallback_models if m.strip()]
     if data.openai_api_key:
@@ -312,7 +313,7 @@ async def update_runtime_settings(request: Request, s: Session, data: RuntimeSet
 
 
 class LlmTestRequest(Contract):
-    provider: Literal["openai", "anthropic", "openrouter", "managed"] = "openai"
+    provider: Literal["openai", "anthropic", "openrouter"] = "openai"
     model: str | None = None
 
 
@@ -331,16 +332,6 @@ async def test_llm_settings(request: Request, s: Session, data: LlmTestRequest):
     ws = await _get_or_create_settings(s, tid)
     secret = request.app.state.settings.repohive_secret_key.get_secret_value()
     model = data.model or ws.default_model
-
-    if data.provider == "managed" or ws.llm_mode == "managed":
-        ms = max(1, int((time.perf_counter() - t0) * 1000))
-        return LlmTestResponse(
-            ok=True,
-            provider="managed",
-            model=model,
-            latency_ms=ms,
-            message="Managed RepoHive model router is ready.",
-        )
 
     enc_map = {
         "openai": ("openai_api_key", ws.openai_api_key_enc, "sk-"),

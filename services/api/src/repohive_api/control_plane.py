@@ -479,7 +479,6 @@ async def get_entitlements(request: Request, s: Session):
             "sandbox_minutes": limits.sandbox_minutes,
             "log_retention_days": limits.log_retention_days,
             "concurrency": limits.concurrency,
-            "managed_tokens": limits.managed_tokens,
         },
         features=resolved,
         feature_list=list(resolved.values()),

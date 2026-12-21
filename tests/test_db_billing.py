@@ -113,7 +113,7 @@ async def test_vault_tenant_context(db):
 
 
 async def test_entitlements_and_self_hosted(db, monkeypatch):
-    args = dict(private=True, byok=True, active=0, sandbox_seconds=0, managed_tokens=0)
+    args = dict(private=True, byok=True, active=0, sandbox_seconds=0)
     with pytest.raises(PermissionError):
         check_entitlements(Plan.FREE, "build", **args)
     check_entitlements(Plan.TEAM, "build", **args)
@@ -126,7 +126,6 @@ async def test_entitlements_and_self_hosted(db, monkeypatch):
         byok=True,
         active=0,
         sandbox_seconds=0,
-        managed_tokens=0,
     )
     monkeypatch.setenv("SELF_HOSTED", "true")
     check_entitlements(Plan.FREE, "build", **args)

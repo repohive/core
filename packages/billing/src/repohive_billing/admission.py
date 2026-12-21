@@ -21,7 +21,6 @@ async def admit_run(
     byok: bool,
     is_self_hosted: bool | None = None,
     requested_seconds: int = 1,
-    requested_tokens: int = 1,
 ) -> AgentRun:
     """Claim a queued run in the caller's tenant transaction; retrying the claim is idempotent."""
     tenant_id: UUID = session.info["tenant_id"]
@@ -67,7 +66,6 @@ async def admit_run(
         raise PermissionError("Another rebase is active for this repository")
     meter, now = UsageMeter(session), datetime.now(UTC)
     total = await meter.monthly_summary(now)
-    managed = await meter.monthly_summary(now, managed_only=True)
     check_entitlements(
         tenant.plan,
         TypeAdapter(AgentName).validate_python(run.agent),
@@ -76,9 +74,7 @@ async def admit_run(
         byok=byok,
         active=(await session.execute(active)).scalar_one(),
         sandbox_seconds=ceil(total.sandbox_seconds),
-        managed_tokens=managed.tokens_in + managed.tokens_out,
         requested_seconds=requested_seconds,
-        requested_tokens=requested_tokens,
     )
     run.status, run.started_at = RunStatus.RUNNING, now
     await session.flush()

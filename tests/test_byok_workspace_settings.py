@@ -29,16 +29,16 @@ async def test_workspace_settings_key_counts_as_byok(platform):
         assert step.output["byok"] is True
 
 
-async def test_managed_mode_workspace_key_is_not_byok(platform):
+async def test_legacy_llm_mode_workspace_key_still_counts_as_byok(platform):
     ref, acts, runner, complete = await setup_run(platform, byok=False)
     async with platform.app.state.db.tenant_session(ref.tenant_id) as s:
         ws = await s.get(WorkspaceSettings, ref.tenant_id) or WorkspaceSettings(
             tenant_id=ref.tenant_id
         )
-        ws.llm_mode = "managed"
+        ws.llm_mode = "managed"  # legacy value from before RepoHive became BYOK-only
         ws.openai_api_key_enc = "v1:encrypted-fixture"
         ws.anthropic_api_key_enc = None
         ws.openrouter_api_key_enc = None
         s.add(ws)
     async with platform.app.state.db.tenant_session(ref.tenant_id) as s:
-        assert await tenant_has_byok(s) is False
+        assert await tenant_has_byok(s) is True

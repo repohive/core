@@ -54,7 +54,6 @@ class PlanLimits:
     sandbox_minutes: int
     log_retention_days: int
     concurrency: int
-    managed_tokens: int
 
 
 PLAN_LIMITS: dict[Plan, PlanLimits] = {
@@ -63,28 +62,24 @@ PLAN_LIMITS: dict[Plan, PlanLimits] = {
         sandbox_minutes=60,
         log_retention_days=7,
         concurrency=1,
-        managed_tokens=100_000,
     ),
     Plan.PRO: PlanLimits(
         max_repos=10,
         sandbox_minutes=600,
         log_retention_days=30,
         concurrency=3,
-        managed_tokens=1_000_000,
     ),
     Plan.TEAM: PlanLimits(
         max_repos=9999,
         sandbox_minutes=3000,
         log_retention_days=90,
         concurrency=10,
-        managed_tokens=5_000_000,
     ),
     Plan.ENTERPRISE: PlanLimits(
         max_repos=99999,
         sandbox_minutes=20000,
         log_retention_days=365,
         concurrency=50,
-        managed_tokens=50_000_000,
     ),
 }
 

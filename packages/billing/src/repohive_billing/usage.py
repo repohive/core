@@ -27,7 +27,7 @@ class UsageMeter:
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         cost_usd: Decimal = Decimal(0),
-        source: Literal["managed", "byok"] = "managed",
+        source: Literal["managed", "byok"] = "byok",
         runs: int = 0,
     ) -> None:
         quantities = {
@@ -65,14 +65,12 @@ class UsageMeter:
                 .on_conflict_do_nothing(index_elements=["tenant_id", "event_key", "meter"])
             )
 
-    async def monthly_summary(self, month: datetime, *, managed_only: bool = False) -> UsageSummary:
+    async def monthly_summary(self, month: datetime) -> UsageSummary:
         start = month.astimezone(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         end = start.replace(year=start.year + (start.month == 12), month=start.month % 12 + 1)
         query = select(UsageLedger.meter, func.sum(UsageLedger.quantity)).where(
             UsageLedger.tenant_id == self.tenant_id, UsageLedger.at >= start, UsageLedger.at < end
         )
-        if managed_only:
-            query = query.where(UsageLedger.source == "managed")
         rows = await self.session.execute(query.group_by(UsageLedger.meter))
         quantities = {meter: quantity for meter, quantity in rows}
         return UsageSummary(

@@ -26,7 +26,6 @@ async def queue_run(
     now = datetime.now(UTC)
     meter = UsageMeter(s)
     total = await meter.monthly_summary(now)
-    managed = await meter.monthly_summary(now, managed_only=True)
     active = await s.scalar(
         select(func.count())
         .select_from(AgentRun)
@@ -43,7 +42,6 @@ async def queue_run(
             byok=await tenant_has_byok(s),
             active=active,
             sandbox_seconds=ceil(total.sandbox_seconds),
-            managed_tokens=managed.tokens_in + managed.tokens_out,
             is_self_hosted=request.app.state.settings.self_hosted,
         )
     except PermissionError as exc:

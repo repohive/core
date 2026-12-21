@@ -827,10 +827,6 @@
             "title": "Concurrency",
             "type": "integer"
           },
-          "managed_tokens": {
-            "title": "Managed Tokens",
-            "type": "integer"
-          },
           "private_repositories": {
             "title": "Private Repositories",
             "type": "boolean"
@@ -843,7 +839,6 @@
         "required": [
           "concurrency",
           "sandbox_minutes",
-          "managed_tokens",
           "byok",
           "private_repositories",
           "agents"
@@ -1281,10 +1276,6 @@
           },
           "llm_mode": {
             "default": "byok",
-            "enum": [
-              "managed",
-              "byok"
-            ],
             "title": "Llm Mode",
             "type": "string"
           },
@@ -1333,8 +1324,7 @@
             "enum": [
               "openai",
               "anthropic",
-              "openrouter",
-              "managed"
+              "openrouter"
             ],
             "title": "Provider",
             "type": "string"
