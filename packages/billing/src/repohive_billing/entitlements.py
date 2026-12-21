@@ -120,7 +120,7 @@ FEATURE_CATALOG: dict[FeatureKey, FeatureDefinition] = {
         name="Autonomous Fix Agent",
         description="Generate verified bug fixes and pull requests from issue reports.",
         category="agents",
-        min_plan=Plan.PRO,
+        min_plan=Plan.FREE,
     ),
     FeatureKey.AGENT_BUMP_DEPS: FeatureDefinition(
         key=FeatureKey.AGENT_BUMP_DEPS,
@@ -206,7 +206,7 @@ FEATURE_CATALOG: dict[FeatureKey, FeatureDefinition] = {
         name="Bring Your Own LLM Keys (BYOK)",
         description="Route through your own encrypted OpenAI, Anthropic, or OpenRouter keys.",
         category="governance",
-        min_plan=Plan.PRO,
+        min_plan=Plan.FREE,
     ),
     FeatureKey.GOV_AUDIT_LOG: FeatureDefinition(
         key=FeatureKey.GOV_AUDIT_LOG,

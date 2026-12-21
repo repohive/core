@@ -117,6 +117,17 @@ async def test_entitlements_and_self_hosted(db, monkeypatch):
     with pytest.raises(PermissionError):
         check_entitlements(Plan.FREE, "build", **args)
     check_entitlements(Plan.TEAM, "build", **args)
+    # Cloud Free allows bring-your-own LLM keys on public repositories.
+    monkeypatch.setenv("SELF_HOSTED", "false")
+    check_entitlements(
+        Plan.FREE,
+        "fix",
+        private=False,
+        byok=True,
+        active=0,
+        sandbox_seconds=0,
+        managed_tokens=0,
+    )
     monkeypatch.setenv("SELF_HOSTED", "true")
     check_entitlements(Plan.FREE, "build", **args)
     billing = StripeBillingService(db, {}, dashboard_url="https://dashboard.example")

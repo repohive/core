@@ -21,7 +21,7 @@ class Entitlements:
 
 
 PLANS = {
-    Plan.FREE: Entitlements(1, 60, 100_000, False, False, frozenset({"triage", "fix", "review"})),
+    Plan.FREE: Entitlements(1, 60, 100_000, True, False, frozenset({"triage", "fix", "review"})),
     Plan.PRO: Entitlements(3, 600, 1_000_000, True, True, ALL_AGENTS - {"plan", "build"}),
     Plan.TEAM: Entitlements(10, 3000, 5_000_000, True, True, ALL_AGENTS),
     Plan.ENTERPRISE: Entitlements(50, 20_000, 50_000_000, True, True, ALL_AGENTS),
