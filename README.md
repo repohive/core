@@ -85,3 +85,9 @@ docker compose -f docker-compose.prod.yml up -d --scale worker=3
 ```
 
 See [`docs.repohive.stashdev.com/self-hosting`](https://docs.repohive.stashdev.com/self-hosting) for the full Caddyfile, firewall, and GitHub App setup guide.
+
+The API grants super-admin access to signed-in accounts matching `REPOHIVE_ADMIN_LOGINS`
+(GitHub usernames) or `REPOHIVE_ADMIN_EMAILS`. Both accept a comma-separated string or a JSON
+list, ignore case and surrounding whitespace, and default to empty. Password signup does not
+verify email ownership, so only allowlist addresses of existing accounts whose ownership you
+have confirmed.

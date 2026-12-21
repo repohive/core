@@ -52,8 +52,14 @@ async def save_step(s, ref, seq, kind, output, inputs=None, tokens=0):
     return step
 
 
-async def run_row(s, ref):
-    return (await s.scalars(scoped(s, AgentRun).where(AgentRun.id == ref.run_id))).one()
+async def run_row(s, ref, *, for_update=False, allow_canceled=False):
+    query = scoped(s, AgentRun).where(AgentRun.id == ref.run_id)
+    if for_update:
+        query = query.with_for_update()
+    run = (await s.scalars(query)).one()
+    if run.status == RunStatus.CANCELED and not allow_canceled:
+        raise PermissionError("Run canceled")
+    return run
 
 
 @dataclass
@@ -254,7 +260,7 @@ class AgentActivities:
     async def run_verify_commands(self, ref: RunRef) -> str:
         lease = self.leases[ref]
         async with self.db.tenant_session(ref.tenant_id) as s:
-            run = await run_row(s, ref)
+            run = await run_row(s, ref, for_update=True)
             run.status = RunStatus.VERIFYING
             proposal = (await get_step(s, ref, JournalSeq.PROPOSAL)).output
         status, results = await verify_proposal(lease.runner, lease.config, proposal["snapshot"])
@@ -295,7 +301,7 @@ class AgentActivities:
 
         async def authorized():
             async with self.db.tenant_session(ref.tenant_id) as s:
-                current = await self._access(s, run)
+                current = await self._access(s, await run_row(s, ref))
                 if (
                     current.repository_id != info["repository_id"]
                     or current.installation_id != info["installation_id"]
@@ -329,7 +335,7 @@ class AgentActivities:
         # The unique journal slot is committed before the first external side effect.
         # Concurrent deliveries cannot both claim it, even on SQLite.
         async with self.db.tenant_session(ref.tenant_id) as s:
-            (await run_row(s, ref)).status = RunStatus.WRITING
+            (await run_row(s, ref, for_update=True)).status = RunStatus.WRITING
             s.add(
                 RunStep(
                     tenant_id=ref.tenant_id,
@@ -409,7 +415,7 @@ class AgentActivities:
     @activity.defn
     async def record_usage(self, ref: RunRef, status: str) -> None:
         async with self.db.tenant_session(ref.tenant_id) as s:
-            run = await run_row(s, ref)
+            run = await run_row(s, ref, for_update=True, allow_canceled=True)
             if run.finished_at:
                 return
             now = datetime.now(UTC)

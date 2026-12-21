@@ -1,7 +1,9 @@
+import json
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from repohive_contracts import Plan
 
 
@@ -11,7 +13,7 @@ class ApiSettings(BaseSettings):
     temporal_namespace: str = "default"
     temporal_task_queue: str = "repohive"
     github_oauth_client_id: str = ""
-    github_oauth_client_secret: str = ""
+    github_oauth_client_secret: SecretStr = SecretStr("")
     stripe_api_key: SecretStr = SecretStr("")
     stripe_webhook_secret: SecretStr = SecretStr("")
     stripe_prices: dict[Plan, str] = {}
@@ -24,6 +26,12 @@ class ApiSettings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
     otlp_endpoint: str | None = None
     api_bearer_token: SecretStr | None = None
+    admin_logins: Annotated[list[str], NoDecode] = Field(
+        default_factory=list, validation_alias="REPOHIVE_ADMIN_LOGINS"
+    )
+    admin_emails: Annotated[list[str], NoDecode] = Field(
+        default_factory=list, validation_alias="REPOHIVE_ADMIN_EMAILS"
+    )
     dev_auth: bool = False
     repohive_secret_key: SecretStr = SecretStr(
         "dev-insecure-repohive-secret-key-change-in-production"
@@ -31,3 +39,19 @@ class ApiSettings(BaseSettings):
     provider_wrapping_keys: dict[str, SecretStr] = {}
     provider_key_version: str = "1"
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    def __init__(self, **values):
+        # Support the Python field names without accepting unprefixed environment variables.
+        for name in ("admin_emails", "admin_logins"):
+            if name in values:
+                values[f"REPOHIVE_{name.upper()}"] = values.pop(name)
+        super().__init__(**values)
+
+    @field_validator("admin_logins", "admin_emails", mode="before")
+    @classmethod
+    def normalize_allowlist(cls, value):
+        if isinstance(value, str):
+            value = json.loads(value) if value.lstrip().startswith("[") else value.split(",")
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError("Expected a list of strings")
+        return [item.strip().lower() for item in value if item.strip()]

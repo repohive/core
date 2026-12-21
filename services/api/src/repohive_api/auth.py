@@ -32,7 +32,7 @@ from repohive_db import (
 from sqlalchemy import delete, func, select
 
 from .control_plane import seed_dev_workspace_data
-from .runtime import authenticate
+from .runtime import authenticate, is_superadmin
 from .security import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_DAYS,
@@ -236,7 +236,8 @@ async def signup(request: Request, response: Response, data: SignupInput):
         if existing is not None:
             raise HTTPException(409, "An account with this email already exists")
 
-        tid = uuid4()
+    tid = uuid4()
+    async with db.tenant_session(tid) as s:
         tenant = Tenant(
             id=tid,
             slug=_slugify(data.workspace_name or data.name),
@@ -249,11 +250,10 @@ async def signup(request: Request, response: Response, data: SignupInput):
             password_hash=hash_password(data.password),
             default_tenant_id=tid,
         )
-        raw.add(tenant)
-        raw.add(user)
-
-    token, token_hash, expires_at = issue_session_token(tid)
-    async with db.tenant_session(tid) as s:
+        s.add(tenant)
+        s.add(user)
+        await s.flush()
+        token, token_hash, expires_at = issue_session_token(tid)
         s.add(TenantMembership(tenant_id=tid, user_id=user.id, role="owner"))
         s.add(WorkspaceSettings(tenant_id=tid))
         s.add(
@@ -271,6 +271,7 @@ async def signup(request: Request, response: Response, data: SignupInput):
 
     _set_session_cookie(response, token, settings)
     return AuthResponseDTO(
+        is_admin=is_superadmin(user, settings),
         user=UserDTO.model_validate(user),
         tenant=TenantDTO.model_validate(tenant),
         role="owner",
@@ -290,12 +291,11 @@ async def login(request: Request, response: Response, data: LoginInput):
         if user is None or not verify_password(data.password, user.password_hash):
             raise HTTPException(401, "Invalid email or password")
         tid = user.default_tenant_id or settings.default_tenant_id
-        tenant = await raw.get(Tenant, tid)
-        if tenant is None:
-            raise HTTPException(404, "Workspace not found")
-
     token, token_hash, expires_at = issue_session_token(tid)
     async with db.tenant_session(tid) as s:
+        tenant = await s.get(Tenant, tid)
+        if tenant is None:
+            raise HTTPException(404, "Workspace not found")
         membership = await s.scalar(
             select(TenantMembership).where(
                 TenantMembership.tenant_id == tid, TenantMembership.user_id == user.id
@@ -315,6 +315,7 @@ async def login(request: Request, response: Response, data: LoginInput):
 
     _set_session_cookie(response, token, settings)
     return AuthResponseDTO(
+        is_admin=is_superadmin(user, settings),
         user=UserDTO.model_validate(user),
         tenant=TenantDTO.model_validate(tenant),
         role=role,
@@ -356,13 +357,11 @@ async def me(request: Request):
     tid: UUID = request.state.tenant_id
     user_id: UUID | None = getattr(request.state, "user_id", None)
 
-    async with db.raw_session() as raw:
-        tenant = await raw.get(Tenant, tid)
+    async with db.tenant_session(tid) as s:
+        tenant = await s.get(Tenant, tid)
         if tenant is None:
             raise HTTPException(404, "Workspace not found")
-        user = await raw.get(User, user_id) if user_id else None
-
-    async with db.tenant_session(tid) as s:
+        user = await s.get(User, user_id) if user_id else None
         onboarding = await compute_setup_status(s, settings)
         role = "owner"
         if user is not None:
@@ -385,6 +384,7 @@ async def me(request: Request):
         user_dto = UserDTO.model_validate(user)
 
     return AuthResponseDTO(
+        is_admin=is_superadmin(user, settings),
         user=user_dto,
         tenant=TenantDTO.model_validate(tenant),
         role=role,
@@ -480,8 +480,6 @@ async def github_oauth_callback(
                 avatar_url=profile.get("avatar_url"),
                 default_tenant_id=tid,
             )
-            raw.add(tenant)
-            raw.add(user)
             is_new = True
         else:
             user.github_login = gh_login
@@ -492,6 +490,8 @@ async def github_oauth_callback(
     token, token_hash, expires_at = issue_session_token(tid)
     async with db.tenant_session(tid) as s:
         if is_new:
+            s.add_all([tenant, user])
+            await s.flush()
             s.add(TenantMembership(tenant_id=tid, user_id=user.id, role="owner"))
             s.add(WorkspaceSettings(tenant_id=tid))
         s.add(

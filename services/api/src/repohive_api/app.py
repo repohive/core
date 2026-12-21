@@ -10,18 +10,17 @@ from fastapi.responses import JSONResponse
 from repohive_billing import StripeBillingService
 from repohive_contracts import Mode
 from repohive_contracts.workflow import JournalSeq
-from repohive_db import Base, Database, RunStep, Tenant, User, WorkspaceSettings
+from repohive_db import Base, Database, RunStep, Tenant, WorkspaceSettings
 from repohive_github import InstallationTokens, RepoAccess
 from repohive_observability import configure_logging, configure_telemetry, correlation
-from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from temporalio.client import Client
 
-from . import auth, control_plane, mobile_push, routes, setup_routes, webhooks
+from . import admin, auth, control_plane, mobile_push, routes, setup_routes, webhooks
 from .runs import dispatch
-from .runtime import ApiDependencies, MemoryStarter, TemporalStarter, scoped
+from .runtime import ApiDependencies, MemoryStarter, TemporalStarter, scoped, tenant_ids
 from .security import decrypt_secret
 from .settings import ApiSettings
 
@@ -30,12 +29,7 @@ async def dispatch_pending(app):
     """Retry committed runs whose workflow start has not been confirmed, across all tenants."""
     request = Request({"type": "http", "app": app, "headers": []})
     pending: list[tuple] = []
-    async with app.state.db.raw_session() as raw:
-        tenants = set((await raw.scalars(select(Tenant.id))).all())
-        tenants.update((await raw.scalars(select(User.default_tenant_id))).all())
-    tenants.add(app.state.settings.default_tenant_id)
-    tenants.discard(None)
-    for tid in tenants:
+    for tid in await tenant_ids(app.state.db, app.state.settings.default_tenant_id):
         async with app.state.db.tenant_session(tid) as s:
             ids = (
                 await s.scalars(
@@ -144,6 +138,7 @@ def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None
                             raise
                         structlog.get_logger().warning("temporal.unavailable.dev_dispatcher")
                 app.state.starter = starter or MemoryStarter()
+                app.state.temporal = starter.client if isinstance(starter, TemporalStarter) else None
                 recovery = asyncio.create_task(recover_dispatches(app))
                 try:
                     yield
@@ -194,6 +189,7 @@ def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None
     app.include_router(routes.router)
     app.include_router(routes.public)
     app.include_router(auth.router)
+    app.include_router(admin.router)
     app.include_router(setup_routes.router)
     app.include_router(setup_routes.manifest_callback_router)
     app.include_router(setup_routes.public)

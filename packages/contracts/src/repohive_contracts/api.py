@@ -16,6 +16,8 @@ class TenantDTO(Contract):
     slug: str
     mode: Mode
     plan: Plan
+    suspended: bool = False
+    suspended_reason: str | None = None
     stripe_customer_id: str | None = None
     stripe_subscription_id: str | None = None
     created_at: datetime
@@ -132,6 +134,7 @@ class SetupStatusDTO(Contract):
 
 
 class AuthResponseDTO(Contract):
+    is_admin: bool = False
     user: UserDTO
     tenant: TenantDTO
     role: str

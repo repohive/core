@@ -164,7 +164,14 @@ async def test_postgres_rls_owner_and_pool_reset():
                         "SELECT relname FROM pg_class WHERE relrowsecurity AND relforcerowsecurity"
                     )
                 )
-                assert set(Base.metadata.tables) <= set(forced)
+                forced_tables = set(forced)
+                tenant_tables = {
+                    table.name
+                    for table in Base.metadata.sorted_tables
+                    if table.name == "tenants" or "tenant_id" in table.c
+                }
+                assert tenant_tables <= forced_tables
+                assert "admin_audit_logs" not in forced_tables
         with pytest.raises(DBAPIError):
             async with db.tenant_session(ids[0]) as session:
                 session.add(

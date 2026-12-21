@@ -10,7 +10,7 @@ from fastapi import Depends, HTTPException, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from repohive_billing import StripeBillingService
 from repohive_contracts.workflow import RunRef
-from repohive_db import Database, GithubInstallation, Repository, UserSession
+from repohive_db import Database, GithubInstallation, Repository, Tenant, User, UserSession
 from repohive_github import RepoAccess
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +19,7 @@ from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from .security import SESSION_COOKIE_NAME, hash_session_token, parse_session_tenant
+from .settings import ApiSettings
 
 
 class WorkflowStarter(Protocol):
@@ -121,6 +122,42 @@ async def authenticate(
         return
 
     raise HTTPException(401, "Authentication required", headers={"WWW-Authenticate": "Bearer"})
+
+
+async def tenant_ids(db: Database, default_tenant_id: UUID) -> set[UUID]:
+    # FORCE RLS can hide tenants in an unscoped session. Users are global.
+    async with db.raw_session() as s:
+        ids = set(await s.scalars(select(Tenant.id)))
+        defaults = select(User.default_tenant_id).where(User.default_tenant_id.is_not(None))
+        ids.update(await s.scalars(defaults.distinct()))
+    return ids | {default_tenant_id}
+
+
+def is_superadmin(user: User | None, settings: ApiSettings) -> bool:
+    return user is not None and (
+        user.email.strip().lower() in settings.admin_emails
+        or (
+            user.github_login is not None
+            and user.github_login.strip().lower() in settings.admin_logins
+        )
+    )
+
+
+async def require_superadmin(request: Request, _: Annotated[None, Depends(authenticate)]) -> None:
+    uid = request.state.user_id
+    async with request.app.state.db.raw_session() as s:
+        user = await s.get(User, uid) if uid else None
+    if not is_superadmin(user, request.app.state.settings):
+        raise HTTPException(403, "Super-admin access required")
+    request.state.admin_user = user
+
+
+async def workspace_access(request: Request, _: Annotated[None, Depends(authenticate)]) -> None:
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        tid = request.state.tenant_id
+        async with request.app.state.db.tenant_session(tid) as s:
+            if await s.scalar(select(Tenant.suspended_at).where(Tenant.id == tid)):
+                raise HTTPException(403, "Workspace suspended")
 
 
 async def session(request: Request) -> AsyncIterator[AsyncSession]:

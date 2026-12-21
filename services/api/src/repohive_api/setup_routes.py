@@ -28,10 +28,10 @@ from repohive_db import ContactSubmission, GithubInstallation, Repository, Works
 from sqlalchemy import select
 
 from .auth import compute_setup_status
-from .runtime import Session, authenticate, lookup
+from .runtime import Session, lookup, workspace_access
 from .security import decrypt_secret, encrypt_secret, mask_secret, sign_state, verify_state
 
-router = APIRouter(prefix="/api/v1", dependencies=[Depends(authenticate)], tags=["setup"])
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(workspace_access)], tags=["setup"])
 public = APIRouter(prefix="/api/v1/public", tags=["public"])
 manifest_callback_router = APIRouter(prefix="/api/v1", tags=["setup"])
 

@@ -44,9 +44,9 @@ from stripe import SignatureVerificationError
 
 from .mobile_push import send_tenant_push
 from .runs import dispatch, queue_run
-from .runtime import Session, authenticate, lookup, scoped
+from .runtime import Session, lookup, scoped, workspace_access
 
-router = APIRouter(prefix="/api/v1", dependencies=[Depends(authenticate)])
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(workspace_access)])
 public = APIRouter(prefix="/api/v1")
 
 
@@ -166,7 +166,7 @@ class ManualRun(Contract):
 @router.post("/runs", response_model=AgentRunDTO, status_code=201)
 async def manual_run(request: Request, data: ManualRun):
     state = request.app.state
-    async with state.db.tenant_session(state.settings.default_tenant_id) as s:
+    async with state.db.tenant_session(request.state.tenant_id) as s:
         repo = await lookup(s, Repository, data.repo_id)
         install = await lookup(s, GithubInstallation, repo.installation_id)
         if not repo.enabled or install.suspended_at:
@@ -373,7 +373,7 @@ def billing_service(request):
 async def checkout(request: Request, data: CheckoutInput):
     try:
         return await billing_service(request).checkout(
-            request.app.state.settings.default_tenant_id, data.plan, data.request_id
+            request.state.tenant_id, data.plan, data.request_id
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -383,7 +383,7 @@ async def checkout(request: Request, data: CheckoutInput):
 async def portal(request: Request):
     settings = request.app.state.settings
     try:
-        url = await billing_service(request).portal(settings.default_tenant_id)
+        url = await billing_service(request).portal(request.state.tenant_id)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     return BillingCheckout(url=url, self_hosted=settings.self_hosted)

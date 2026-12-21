@@ -1,5 +1,6 @@
 from .byok import tenant_has_byok
 from .models import (
+    AdminAuditLog,
     AgentRun,
     AuditLog,
     Base,
@@ -28,6 +29,7 @@ from .models import (
 from .session import Database, default_database, tenant_session
 
 __all__ = [
+    "AdminAuditLog",
     "AgentRun",
     "AuditLog",
     "Base",

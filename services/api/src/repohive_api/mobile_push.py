@@ -14,12 +14,12 @@ from repohive_db import MobilePushToken
 from sqlalchemy import desc
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .runtime import Session, authenticate, scoped
+from .runtime import Session, scoped, workspace_access
 
 router = APIRouter(
     prefix="/api/v1/mobile",
     tags=["mobile"],
-    dependencies=[Depends(authenticate)],
+    dependencies=[Depends(workspace_access)],
 )
 
 EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"

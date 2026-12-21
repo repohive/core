@@ -51,9 +51,9 @@ from repohive_db import (
 from sqlalchemy import desc, func, select
 
 from .mobile_push import send_tenant_push
-from .runtime import Session, authenticate, lookup, scoped
+from .runtime import Session, lookup, scoped, workspace_access
 
-router = APIRouter(prefix="/api/v1", dependencies=[Depends(authenticate)], tags=["control-plane"])
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(workspace_access)], tags=["control-plane"])
 
 
 async def _actor_info(request: Request, s: Session) -> tuple[UUID | None, str]:
@@ -1266,7 +1266,11 @@ async def decide_approval(
     request: Request,
     s: Session,
 ):
-    run = await lookup(s, AgentRun, run_id)
+    run = await s.scalar(scoped(s, AgentRun).where(AgentRun.id == run_id).with_for_update())
+    if run is None:
+        raise HTTPException(404, "AgentRun not found")
+    if run.status == RunStatus.CANCELED:
+        raise HTTPException(409, "Run canceled")
     repo = await lookup(s, Repository, run.repo_id)
     rep = dict(run.report) if isinstance(run.report, dict) else {}
 

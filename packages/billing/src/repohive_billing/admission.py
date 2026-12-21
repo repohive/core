@@ -32,6 +32,8 @@ async def admit_run(
     tenant = (
         await session.scalars(select(Tenant).where(Tenant.id == tenant_id).with_for_update())
     ).one()
+    if tenant.suspended:
+        raise PermissionError("Tenant suspended")
     run = (
         await session.scalars(
             select(AgentRun)

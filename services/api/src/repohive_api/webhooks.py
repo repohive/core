@@ -26,7 +26,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .runs import dispatch, queue_run
-from .runtime import scoped
+from .runtime import scoped, tenant_ids
 from .security import decrypt_secret
 
 router = APIRouter()
@@ -209,20 +209,19 @@ async def github(
     secret_key = settings.repohive_secret_key.get_secret_value()
     tid: UUID | None = None
     if x_hub_signature_256:
-        async with request.app.state.db.raw_session() as raw:
-            rows = (
-                await raw.scalars(
-                    select(WorkspaceSettings).where(
-                        WorkspaceSettings.github_webhook_secret_enc.is_not(None)
+        db = request.app.state.db
+        for candidate in await tenant_ids(db, settings.default_tenant_id):
+            async with db.tenant_session(candidate) as s:
+                encrypted = await s.scalar(
+                    select(WorkspaceSettings.github_webhook_secret_enc).where(
+                        WorkspaceSettings.tenant_id == candidate
                     )
                 )
-            ).all()
-        for ws in rows:
-            wh_secret = decrypt_secret(
-                secret_key, ws.tenant_id, "github_webhook_secret", ws.github_webhook_secret_enc
-            )
+            if not encrypted:
+                continue
+            wh_secret = decrypt_secret(secret_key, candidate, "github_webhook_secret", encrypted)
             if wh_secret and verify_signature(wh_secret.encode(), body, x_hub_signature_256):
-                tid = ws.tenant_id
+                tid = candidate
                 break
     if tid is None:
         raise HTTPException(401, "Invalid GitHub signature")

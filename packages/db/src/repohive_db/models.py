@@ -15,6 +15,7 @@ from sqlalchemy import (
     Index,
     LargeBinary,
     Numeric,
+    Text,
     UniqueConstraint,
     func,
 )
@@ -46,9 +47,15 @@ class Tenant(Identity, Base):
     slug: Mapped[str] = mapped_column(unique=True)
     mode: Mapped[Mode] = mapped_column(default=Mode.CLOUD)
     plan: Mapped[Plan] = mapped_column(default=Plan.FREE)
+    suspended_at: Mapped[datetime | None]
+    suspended_reason: Mapped[str | None] = mapped_column(Text)
     stripe_customer_id: Mapped[str | None] = mapped_column(unique=True)
     stripe_subscription_id: Mapped[str | None] = mapped_column(unique=True)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    @property
+    def suspended(self) -> bool:
+        return self.suspended_at is not None
 
 
 class GithubInstallation(Scoped, Base):
@@ -138,6 +145,7 @@ class AgentRun(Scoped, Base):
     base_sha: Mapped[str]
     status: Mapped[RunStatus] = mapped_column(default=RunStatus.QUEUED)
     report: Mapped[Document | None] = mapped_column(JsonType, nullable=True)
+    queued_at: Mapped[datetime | None]
     started_at: Mapped[datetime | None]
     finished_at: Mapped[datetime | None]
     __table_args__ = (
@@ -244,7 +252,21 @@ class ContactSubmission(Identity, Base):
     company: Mapped[str | None]
     topic: Mapped[str]
     message: Mapped[str]
+    status: Mapped[str] = mapped_column(default="new", server_default="new")
+    admin_notes: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime | None]
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class AdminAuditLog(Identity, Base):
+    __tablename__ = "admin_audit_logs"
+    actor_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    actor_login: Mapped[str]
+    action: Mapped[str] = mapped_column(index=True)
+    target_type: Mapped[str]
+    target_id: Mapped[str | None]
+    details_json: Mapped[Document] = mapped_column(JsonType, default=dict, server_default="{}")
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now(), index=True)
 
 
 class FeatureFlag(Base):

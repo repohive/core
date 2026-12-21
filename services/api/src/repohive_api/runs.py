@@ -18,6 +18,9 @@ async def queue_run(
     request, s, repo, agent: AgentName, trigger, base_sha, context, delivery=None, task_id=None
 ):
     tid = s.info["tenant_id"]
+    tenant = await s.scalar(select(Tenant).where(Tenant.id == tid).with_for_update(read=True))
+    if tenant.suspended:
+        raise HTTPException(403, "Tenant suspended")
     installation = await s.scalar(
         scoped(s, GithubInstallation).where(GithubInstallation.id == repo.installation_id)
     )
@@ -36,7 +39,7 @@ async def queue_run(
     )
     try:
         check_entitlements(
-            (await s.get(Tenant, tid)).plan,
+            tenant.plan,
             agent,
             private=repo.is_private,
             byok=await tenant_has_byok(s),
@@ -53,6 +56,7 @@ async def queue_run(
         repo_id=repo.id,
         agent=agent,
         trigger=trigger,
+        queued_at=now,
         workflow_id=f"repohive/{tid}/{run_id}",
         base_sha=base_sha,
         task_id=task_id,
@@ -76,12 +80,13 @@ async def dispatch(request: Request, run_id: UUID, tenant_id: UUID) -> bool:
     """
     state = request.app.state
     async with state.db.tenant_session(tenant_id) as s:
+        run = await s.scalar(scoped(s, AgentRun).where(AgentRun.id == run_id).with_for_update())
         step = await s.scalar(
             scoped(s, RunStep)
             .where(RunStep.run_id == run_id, RunStep.seq == JournalSeq.DISPATCH)
             .with_for_update()
         )
-        if step is None:
+        if step is None or run is None:
             # Nothing committed for this run in this tenant; never crash the caller.
             structlog.get_logger().warning(
                 "workflow.dispatch.missing", run_id=str(run_id), tenant_id=str(tenant_id)
@@ -89,9 +94,9 @@ async def dispatch(request: Request, run_id: UUID, tenant_id: UUID) -> bool:
             return False
         if step.output is not None:
             return True
-        run = await s.scalar(scoped(s, AgentRun).where(AgentRun.id == run_id))
-        if run is None:
-            return False
+        if run.status == RunStatus.CANCELED:
+            step.output = {"canceled": True}
+            return True
         try:
             async with asyncio.timeout(10):
                 await state.starter.start(run.workflow_id, RunRef(tenant_id, run.id))
