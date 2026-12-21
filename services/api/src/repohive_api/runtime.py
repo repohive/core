@@ -61,7 +61,7 @@ class ApiDependencies:
     github_http_client: httpx.AsyncClient | None = None
 
 
-async def _resolve_user_session(request: Request, raw_token: str) -> bool:
+async def resolve_user_session(request: Request, raw_token: str) -> bool:
     tid = parse_session_tenant(raw_token)
     if tid is None:
         return False
@@ -103,14 +103,14 @@ async def authenticate(
                 request.state.user_id = None
                 request.state.session_id = None
                 return
-        if await _resolve_user_session(request, credentials.credentials):
+        if await resolve_user_session(request, credentials.credentials):
             return
         raise HTTPException(
             401, "Invalid authentication credentials", headers={"WWW-Authenticate": "Bearer"}
         )
 
     cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
-    if cookie_token and await _resolve_user_session(request, cookie_token):
+    if cookie_token and await resolve_user_session(request, cookie_token):
         return
 
     if settings.dev_auth and not (

@@ -5,9 +5,10 @@ from uuid import UUID
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from repohive_contracts import Plan
+from repohive_db.github_app import GitHubAppSettings
 
 
-class ApiSettings(BaseSettings):
+class ApiSettings(BaseSettings, GitHubAppSettings):
     database_url: str = "sqlite+aiosqlite:///repohive.db"
     temporal_host: str | None = "localhost:7233"
     temporal_namespace: str = "default"
@@ -33,9 +34,6 @@ class ApiSettings(BaseSettings):
         default_factory=list, validation_alias="REPOHIVE_ADMIN_EMAILS"
     )
     dev_auth: bool = False
-    repohive_secret_key: SecretStr = SecretStr(
-        "dev-insecure-repohive-secret-key-change-in-production"
-    )
     provider_wrapping_keys: dict[str, SecretStr] = {}
     provider_key_version: str = "1"
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

@@ -18,6 +18,7 @@ from repohive_contracts import (
     TenantDTO,
     UserDTO,
 )
+from repohive_contracts.api import InstallationSummaryDTO
 from repohive_contracts.core import Contract
 from repohive_db import (
     GithubInstallation,
@@ -29,6 +30,7 @@ from repohive_db import (
     UserSession,
     WorkspaceSettings,
 )
+from repohive_db.github_app import github_app_credentials
 from sqlalchemy import delete, func, select
 
 from .control_plane import seed_dev_workspace_data
@@ -71,14 +73,13 @@ def _set_session_cookie(response: Response, token: str, settings: ApiSettings) -
 async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
     tid = s.info["tenant_id"]
     ws = await s.get(WorkspaceSettings, tid)
-    install_count = (
-        await s.scalar(
-            select(func.count())
-            .select_from(GithubInstallation)
+    installations = (
+        await s.scalars(
+            select(GithubInstallation)
             .where(GithubInstallation.tenant_id == tid)
+            .order_by(GithubInstallation.github_id)
         )
-        or 0
-    )
+    ).all()
     repos_total = (
         await s.scalar(
             select(func.count()).select_from(Repository).where(Repository.tenant_id == tid)
@@ -101,10 +102,20 @@ async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
         or 0
     )
 
-    github_connected = bool(
-        install_count > 0 or (ws and ws.github_app_id and ws.github_private_key_enc)
+    server = github_app_credentials(settings)
+    app = github_app_credentials(settings, ws)
+    github_connected = bool(app.source == "workspace" and app.webhook_secret) or (
+        server.configured and any(i.suspended_at is None for i in installations)
     )
-    github_app_slug = ws.github_app_slug if ws and ws.github_app_slug else None
+    github_app_slug = app.app_slug if app.configured else None
+    install_url = None
+    if server.configured:
+        state = sign_state(
+            settings.repohive_secret_key.get_secret_value(),
+            {"tenant_id": str(tid), "kind": "github_install"},
+        )
+        query = urlencode({"state": state})
+        install_url = f"https://github.com/apps/{server.app_slug}/installations/new?{query}"
 
     llm_configured = bool(
         provider_key_count > 0
@@ -196,6 +207,13 @@ async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
         ),
     ]
     return SetupStatusDTO(
+        github_configured=github_connected,
+        self_hosted=settings.self_hosted,
+        api_public_url=settings.api_public_url,
+        cloud_github_app_configured=server.configured,
+        github_install_url=install_url,
+        github_installations=[InstallationSummaryDTO.model_validate(i) for i in installations],
+        connected_repo_count=repos_total,
         github_connected=github_connected,
         github_app_slug=github_app_slug,
         llm_configured=llm_configured,

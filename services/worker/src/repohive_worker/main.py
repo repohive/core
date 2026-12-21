@@ -1,14 +1,15 @@
 import asyncio
 import base64
-import hashlib
 import signal
 from contextlib import suppress
+from functools import partial
 from uuid import UUID, uuid4
 
 import httpx
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import SecretStr
 from repohive_db import Database, WorkspaceSettings
+from repohive_db.github_app import signing_credentials
+from repohive_db.secrets import decrypt_secret
 from repohive_github import InstallationTokens, RepoAccess
 from repohive_llm import LLMRouter, ProviderKeyVault
 from repohive_observability import configure_logging, configure_telemetry, correlation
@@ -26,18 +27,6 @@ PROVIDER_TO_FIELD = {
     "anthropic": ("anthropic_api_key", "anthropic_api_key_enc"),
     "openrouter": ("openrouter_api_key", "openrouter_api_key_enc"),
 }
-
-
-def decrypt_workspace_secret(
-    secret_key: str, tenant_id: UUID, field: str, ciphertext: str | None
-) -> str | None:
-    if not ciphertext or not ciphertext.startswith("v1:"):
-        return None
-    raw = base64.urlsafe_b64decode(ciphertext[3:].encode("ascii"))
-    nonce, ct = raw[:12], raw[12:]
-    aes = AESGCM(hashlib.sha256(secret_key.encode("utf-8")).digest())
-    aad = f"{tenant_id}:{field}".encode("utf-8")
-    return aes.decrypt(nonce, ct, aad).decode("utf-8")
 
 
 class ActivityHeartbeat(ActivityInboundInterceptor):
@@ -100,7 +89,7 @@ async def serve(settings: WorkerSettings):
                 async with db.tenant_session(tenant_id) as s:
                     ws = await s.get(WorkspaceSettings, tenant_id)
                     if ws is not None:
-                        plaintext = decrypt_workspace_secret(
+                        plaintext = decrypt_secret(
                             secret_key, tenant_id, field_name, getattr(ws, col_name)
                         )
                         if plaintext:
@@ -116,18 +105,6 @@ async def serve(settings: WorkerSettings):
                     return ["openai/gpt-4o-mini"]
                 models = [ws.default_model, *(ws.fallback_models_json or [])]
                 return [m for m in models if m] or ["openai/gpt-4o-mini"]
-
-        async def _resolve_github_app(tenant_id: UUID) -> tuple[str, str] | None:
-            async with db.tenant_session(tenant_id) as s:
-                ws = await s.get(WorkspaceSettings, tenant_id)
-                if not ws or not ws.github_app_id or not ws.github_private_key_enc:
-                    return None
-                pem = decrypt_workspace_secret(
-                    secret_key, tenant_id, "github_private_key", ws.github_private_key_enc
-                )
-                if not pem:
-                    return None
-                return ws.github_app_id, pem
 
         router = LLMRouter(
             ["openai/gpt-4o-mini"],
@@ -147,7 +124,9 @@ async def serve(settings: WorkerSettings):
                     client,
                     InstallationTokens(
                         client,
-                        credentials_resolver=lambda tid=i.tenant_id: _resolve_github_app(tid),
+                        credentials_resolver=partial(
+                            signing_credentials, db, settings, i.tenant_id
+                        ),
                     ),
                     i.github_id,
                     r.github_id,

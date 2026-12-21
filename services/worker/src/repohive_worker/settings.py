@@ -2,9 +2,10 @@ from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from repohive_db.github_app import GitHubAppSettings
 
 
-class WorkerSettings(BaseSettings):
+class WorkerSettings(BaseSettings, GitHubAppSettings):
     database_url: str = "sqlite+aiosqlite:///repohive.db"
     temporal_host: str = "localhost:7233"
     temporal_namespace: str = "default"
@@ -19,9 +20,6 @@ class WorkerSettings(BaseSettings):
     ecs_cluster: str = ""
     ecs_subnets: list[str] = []
     ecs_security_group: str = ""
-    repohive_secret_key: SecretStr = SecretStr(
-        "dev-insecure-repohive-secret-key-change-in-production"
-    )
     provider_wrapping_keys: dict[str, SecretStr] = {}
     provider_key_version: str = "1"
     self_hosted: bool = False

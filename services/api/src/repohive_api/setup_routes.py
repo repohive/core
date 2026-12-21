@@ -11,6 +11,7 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
+from jwt.exceptions import InvalidKeyError
 from pydantic import Field
 from repohive_contracts import (
     AgentName,
@@ -25,15 +26,24 @@ from repohive_contracts import (
 from repohive_contracts.config import AgentPolicy, AutoMergeRules, Triggers, Verification
 from repohive_contracts.core import Contract
 from repohive_db import ContactSubmission, GithubInstallation, Repository, WorkspaceSettings
+from repohive_db.github_app import github_app_credentials
 from sqlalchemy import select
 
 from .auth import compute_setup_status
-from .runtime import Session, lookup, workspace_access
-from .security import decrypt_secret, encrypt_secret, mask_secret, sign_state, verify_state
+from .github_installations import GITHUB_API, app_headers, link_installation, sync_repositories
+from .runtime import Session, lookup, resolve_user_session, scoped, workspace_access
+from .security import (
+    SESSION_COOKIE_NAME,
+    decrypt_secret,
+    encrypt_secret,
+    mask_secret,
+    sign_state,
+    verify_state,
+)
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(workspace_access)], tags=["setup"])
 public = APIRouter(prefix="/api/v1/public", tags=["public"])
-manifest_callback_router = APIRouter(prefix="/api/v1", tags=["setup"])
+callback_router = APIRouter(prefix="/api/v1", tags=["setup"])
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -130,6 +140,82 @@ async def setup_status(request: Request, s: Session):
     return await compute_setup_status(s, request.app.state.settings)
 
 
+async def _install_tenant(request: Request, state: str | None) -> UUID | None:
+    settings = request.app.state.settings
+    payload = verify_state(settings.repohive_secret_key.get_secret_value(), state or "")
+    if isinstance(payload, dict) and payload.get("kind") == "github_install":
+        try:
+            return UUID(str(payload.get("tenant_id")))
+        except ValueError:
+            pass
+    cookie = request.cookies.get(SESSION_COOKIE_NAME)
+    if cookie and await resolve_user_session(request, cookie):
+        return request.state.tenant_id
+    return None
+
+
+@callback_router.get("/github/install/callback", response_class=RedirectResponse, status_code=302)
+async def github_install_callback(
+    request: Request, installation_id: int, setup_action: str = "install", state: str | None = None
+):
+    settings = request.app.state.settings
+    target = f"{settings.dashboard_url.rstrip('/')}/dashboard/setup"
+    if setup_action == "request":
+        return RedirectResponse(f"{target}?github_error=pending_approval", status_code=302)
+    tid = await _install_tenant(request, state)
+    if tid is None:
+        return RedirectResponse(f"{target}?github_error=missing_session", status_code=302)
+
+    client = request.app.state.github_http
+    try:
+        headers = app_headers(github_app_credentials(settings))
+        resp = await client.get(
+            f"{GITHUB_API}/app/installations/{installation_id}", headers=headers
+        )
+        resp.raise_for_status()
+        metadata = resp.json()
+        async with request.app.state.db.tenant_session(tid) as s:
+            install = await link_installation(
+                s, installation_id, metadata["account"]["login"], metadata["permissions"]
+            )
+            if install is None:
+                return RedirectResponse(
+                    f"{target}?github_error=installation_in_use", status_code=302
+                )
+            count = await sync_repositories(s, client, headers, install)
+    except (httpx.HTTPError, InvalidKeyError, ValueError, KeyError, TypeError):
+        return RedirectResponse(f"{target}?github_error=github_api", status_code=302)
+    return RedirectResponse(f"{target}?github_installed=1&repos={count}", status_code=302)
+
+
+class GitHubSyncResult(Contract):
+    installations: int
+    synced_repos: int
+
+
+@router.post("/setup/github-sync", response_model=GitHubSyncResult)
+async def github_sync(request: Request, s: Session):
+    installs = (
+        await s.scalars(
+            scoped(s, GithubInstallation)
+            .where(GithubInstallation.suspended_at.is_(None))
+            .order_by(GithubInstallation.github_id)
+        )
+    ).all()
+    settings = request.app.state.settings
+    ws = await s.get(WorkspaceSettings, s.info["tenant_id"])
+    app = github_app_credentials(settings, ws)
+    count = 0
+    try:
+        for install in installs:
+            count += await sync_repositories(
+                s, request.app.state.github_http, app_headers(app), install
+            )
+    except (httpx.HTTPError, InvalidKeyError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(502, "GitHub repository sync failed") from exc
+    return GitHubSyncResult(installations=len(installs), synced_repos=count)
+
+
 class GitHubManifestRequest(Contract):
     app_name: str = Field(default="RepoHive Bot", min_length=2, max_length=34)
     public_url: str | None = None
@@ -184,7 +270,7 @@ async def build_github_manifest(request: Request, s: Session, data: GitHubManife
     )
 
 
-@manifest_callback_router.get("/setup/github-manifest/callback")
+@callback_router.get("/setup/github-manifest/callback")
 async def github_manifest_callback(
     request: Request, code: str = Query(...), state: str = Query(...)
 ):

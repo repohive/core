@@ -9,7 +9,8 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from repohive_db.secrets import decrypt_secret as decrypt_secret
+from repohive_db.secrets import encrypt_secret as encrypt_secret
 
 SESSION_COOKIE_NAME = "repohive_session"
 SESSION_TTL_DAYS = 30
@@ -40,30 +41,6 @@ def verify_password(password: str, stored: str | None) -> bool:
         return False
     derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
     return hmac.compare_digest(derived, expected)
-
-
-def _derive_aes_key(secret_key: str) -> bytes:
-    return hashlib.sha256(secret_key.encode("utf-8")).digest()
-
-
-def encrypt_secret(secret_key: str, tenant_id: UUID, field: str, plaintext: str) -> str:
-    aes = AESGCM(_derive_aes_key(secret_key))
-    nonce = os.urandom(12)
-    aad = f"{tenant_id}:{field}".encode("utf-8")
-    ct = aes.encrypt(nonce, plaintext.encode("utf-8"), aad)
-    return "v1:" + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
-
-
-def decrypt_secret(secret_key: str, tenant_id: UUID, field: str, ciphertext: str | None) -> str | None:
-    if not ciphertext:
-        return None
-    if not ciphertext.startswith("v1:"):
-        return None
-    raw = base64.urlsafe_b64decode(ciphertext[3:].encode("ascii"))
-    nonce, ct = raw[:12], raw[12:]
-    aes = AESGCM(_derive_aes_key(secret_key))
-    aad = f"{tenant_id}:{field}".encode("utf-8")
-    return aes.decrypt(nonce, ct, aad).decode("utf-8")
 
 
 def mask_secret(plaintext: str | None, *, is_pem: bool = False) -> str | None:
@@ -113,7 +90,7 @@ def sign_state(secret_key: str, payload: dict) -> str:
 
 
 def verify_state(secret_key: str, state: str) -> dict | None:
-    if "." not in state:
+    if not state.isascii() or "." not in state:
         return None
     body, sig = state.rsplit(".", 1)
     expected = hmac.new(

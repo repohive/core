@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID, uuid4
@@ -16,7 +17,15 @@ from repohive_contracts import (
     RepoPolicy,
 )
 from repohive_contracts.core import Contract
-from repohive_db import AgentRun, GithubInstallation, Repository, WebhookDelivery, WorkspaceSettings
+from repohive_db import (
+    AgentRun,
+    Database,
+    GithubInstallation,
+    Repository,
+    WebhookDelivery,
+    WorkspaceSettings,
+)
+from repohive_db.github_app import github_app_credentials
 from repohive_github import GitHubBaseReader, verify_signature
 from repohive_policy import authorize_trigger
 from repohive_policy.gates import enabled
@@ -175,8 +184,31 @@ async def trigger(s, request, event_name, event, delivery):
     return await queue_run(request, s, repo, agent, kind, reader.base_sha, context, delivery)
 
 
+async def _linked_tenant(db: Database, default_tenant_id: UUID, body: bytes) -> UUID | None:
+    try:
+        payload = json.loads(body)
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid event payload") from exc
+    install = payload.get("installation") if isinstance(payload, dict) else None
+    github_id = install.get("id") if isinstance(install, dict) else None
+    if type(github_id) is not int or not 0 < github_id < 2**63:
+        return None
+
+    for candidate in await tenant_ids(db, default_tenant_id):
+        async with db.tenant_session(candidate) as s:
+            linked = await s.scalar(
+                select(GithubInstallation.id).where(
+                    GithubInstallation.tenant_id == candidate,
+                    GithubInstallation.github_id == github_id,
+                )
+            )
+        if linked is not None:
+            return candidate
+    return None
+
+
 class DeliveryResult(Contract):
-    status: Literal["queued", "duplicate", "synced", "ignored"]
+    status: Literal["queued", "duplicate", "synced", "ignored", "ignored_unlinked"]
     run_id: UUID | None = None
 
 
@@ -208,8 +240,15 @@ async def github(
     settings = request.app.state.settings
     secret_key = settings.repohive_secret_key.get_secret_value()
     tid: UUID | None = None
-    if x_hub_signature_256:
-        db = request.app.state.db
+    db = request.app.state.db
+    server = github_app_credentials(settings)
+    if server.webhook_secret and verify_signature(
+        server.webhook_secret.encode(), body, x_hub_signature_256
+    ):
+        tid = await _linked_tenant(db, settings.default_tenant_id, body)
+        if tid is None:
+            return {"status": "ignored_unlinked"}
+    elif x_hub_signature_256:
         for candidate in await tenant_ids(db, settings.default_tenant_id):
             async with db.tenant_session(candidate) as s:
                 encrypted = await s.scalar(

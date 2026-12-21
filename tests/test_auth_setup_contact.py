@@ -284,7 +284,7 @@ async def test_public_contact_endpoint_and_oauth_notice(tmp_path):
         assert "GITHUB_OAUTH_CLIENT_ID" in oauth.json()["detail"]
 
 
-async def test_user_configurable_keys_ignore_env_and_flip_setup_status(tmp_path, monkeypatch):
+async def test_workspace_settings_and_cloud_webhook_secret(tmp_path, monkeypatch):
     import hashlib
     import hmac
 
@@ -293,18 +293,10 @@ async def test_user_configurable_keys_ignore_env_and_flip_setup_status(tmp_path,
     from repohive_llm import LLMRouter
     from repohive_worker.settings import WorkerSettings
 
-    # Confirm user-configurable fields are absent from server/worker settings schemas
-    for removed in (
-        "github_app_id",
-        "github_app_slug",
-        "github_private_key_pem",
-        "github_webhook_secret",
-    ):
-        assert removed not in ApiSettings.model_fields
-    for removed in ("github_app_id", "github_private_key_pem", "litellm_models"):
-        assert removed not in WorkerSettings.model_fields
+    # Per-workspace LLM keys and the legacy PEM name remain outside server settings.
+    assert "github_private_key_pem" not in ApiSettings.model_fields
+    assert "litellm_models" not in WorkerSettings.model_fields
 
-    # Even if env vars are set in the process environment, setup status must remain unconfigured
     monkeypatch.setenv("GITHUB_APP_ID", "12345")
     monkeypatch.setenv("GITHUB_APP_SLUG", "env-slug")
     monkeypatch.setenv("GITHUB_PRIVATE_KEY_PEM", "-----BEGIN RSA PRIVATE KEY-----\nENV\n-----END RSA PRIVATE KEY-----")
@@ -352,6 +344,10 @@ async def test_user_configurable_keys_ignore_env_and_flip_setup_status(tmp_path,
 
         # 1. Initially all items are unconfigured despite env vars
         st = (await client.get("/api/v1/setup/status")).json()
+        assert st["self_hosted"] is True
+        assert st["cloud_github_app_configured"] is False
+        assert st["github_install_url"] is None
+        assert st["github_configured"] is False
         assert st["github_connected"] is False
         assert st["github_app_slug"] is None
         assert st["llm_configured"] is False
@@ -363,10 +359,10 @@ async def test_user_configurable_keys_ignore_env_and_flip_setup_status(tmp_path,
         assert items["repositories"]["configured"] is False
         assert items["repositories"]["href"] == "/dashboard/repos"
 
-        # 2. Webhook signed with env secret is rejected (401)
+        # A valid hosted delivery without an installation is acknowledged.
         payload = b'{"action":"opened"}'
         env_sig = "sha256=" + hmac.new(b"env-webhook-secret", payload, hashlib.sha256).hexdigest()
-        wh_fail = await client.post(
+        unlinked = await client.post(
             "/webhooks/github",
             content=payload,
             headers={
@@ -375,7 +371,8 @@ async def test_user_configurable_keys_ignore_env_and_flip_setup_status(tmp_path,
                 "X-GitHub-Event": "issues",
             },
         )
-        assert wh_fail.status_code == 401
+        assert unlinked.status_code == 200
+        assert unlinked.json() == {"status": "ignored_unlinked"}
 
         # 3. Configure GitHub App in UI -> github_app flips to configured=True & DB webhook secret works
         gh_res = await client.put(

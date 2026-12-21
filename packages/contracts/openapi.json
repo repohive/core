@@ -818,7 +818,8 @@
               "queued",
               "duplicate",
               "synced",
-              "ignored"
+              "ignored",
+              "ignored_unlinked"
             ],
             "title": "Status",
             "type": "string"
@@ -1272,6 +1273,25 @@
         "title": "GitHubSettingsInput",
         "type": "object"
       },
+      "GitHubSyncResult": {
+        "additionalProperties": false,
+        "properties": {
+          "installations": {
+            "title": "Installations",
+            "type": "integer"
+          },
+          "synced_repos": {
+            "title": "Synced Repos",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "installations",
+          "synced_repos"
+        ],
+        "title": "GitHubSyncResult",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -1350,12 +1370,49 @@
         },
         "required": [
           "id",
-          "tenant_id",
           "github_id",
           "account_login",
+          "tenant_id",
           "permissions"
         ],
         "title": "InstallationDTO",
+        "type": "object"
+      },
+      "InstallationSummaryDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "account_login": {
+            "title": "Account Login",
+            "type": "string"
+          },
+          "github_id": {
+            "title": "Github Id",
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "suspended_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suspended At"
+          }
+        },
+        "required": [
+          "id",
+          "github_id",
+          "account_login"
+        ],
+        "title": "InstallationSummaryDTO",
         "type": "object"
       },
       "KillSwitchInput": {
@@ -3050,9 +3107,21 @@
       "SetupStatusDTO": {
         "additionalProperties": false,
         "properties": {
+          "api_public_url": {
+            "title": "Api Public Url",
+            "type": "string"
+          },
+          "cloud_github_app_configured": {
+            "title": "Cloud Github App Configured",
+            "type": "boolean"
+          },
           "completed": {
             "title": "Completed",
             "type": "boolean"
+          },
+          "connected_repo_count": {
+            "title": "Connected Repo Count",
+            "type": "integer"
           },
           "github_app_slug": {
             "anyOf": [
@@ -3065,9 +3134,31 @@
             ],
             "title": "Github App Slug"
           },
+          "github_configured": {
+            "title": "Github Configured",
+            "type": "boolean"
+          },
           "github_connected": {
             "title": "Github Connected",
             "type": "boolean"
+          },
+          "github_install_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Github Install Url"
+          },
+          "github_installations": {
+            "items": {
+              "$ref": "#/components/schemas/InstallationSummaryDTO"
+            },
+            "title": "Github Installations",
+            "type": "array"
           },
           "items": {
             "default": [],
@@ -3108,6 +3199,10 @@
             ],
             "title": "Self Dogfood Repo"
           },
+          "self_hosted": {
+            "title": "Self Hosted",
+            "type": "boolean"
+          },
           "steps": {
             "items": {
               "$ref": "#/components/schemas/SetupStepDTO"
@@ -3117,6 +3212,13 @@
           }
         },
         "required": [
+          "github_configured",
+          "self_hosted",
+          "api_public_url",
+          "cloud_github_app_configured",
+          "github_install_url",
+          "github_installations",
+          "connected_repo_count",
           "github_connected",
           "llm_configured",
           "llm_mode",
@@ -5628,6 +5730,67 @@
         ]
       }
     },
+    "/api/v1/github/install/callback": {
+      "get": {
+        "operationId": "github_install_callback_api_v1_github_install_callback_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "installation_id",
+            "required": true,
+            "schema": {
+              "title": "Installation Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "setup_action",
+            "required": false,
+            "schema": {
+              "default": "install",
+              "title": "Setup Action",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "State"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Github Install Callback",
+        "tags": [
+          "setup"
+        ]
+      }
+    },
     "/api/v1/health": {
       "get": {
         "operationId": "health_api_v1_health_get",
@@ -7644,6 +7807,32 @@
           }
         },
         "summary": "Github Manifest Callback",
+        "tags": [
+          "setup"
+        ]
+      }
+    },
+    "/api/v1/setup/github-sync": {
+      "post": {
+        "operationId": "github_sync_api_v1_setup_github_sync_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitHubSyncResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Github Sync",
         "tags": [
           "setup"
         ]

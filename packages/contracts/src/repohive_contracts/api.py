@@ -23,13 +23,16 @@ class TenantDTO(Contract):
     created_at: datetime
 
 
-class InstallationDTO(Contract):
+class InstallationSummaryDTO(Contract):
     id: UUID
-    tenant_id: UUID
     github_id: int
     account_login: str
-    permissions: dict[str, Any]
     suspended_at: datetime | None = None
+
+
+class InstallationDTO(InstallationSummaryDTO):
+    tenant_id: UUID
+    permissions: dict[str, Any]
 
 
 class RepositoryDTO(Contract):
@@ -120,6 +123,13 @@ class SetupItemDTO(Contract):
 
 
 class SetupStatusDTO(Contract):
+    github_configured: bool
+    self_hosted: bool
+    api_public_url: str
+    cloud_github_app_configured: bool
+    github_install_url: str | None
+    github_installations: list[InstallationSummaryDTO]
+    connected_repo_count: int
     github_connected: bool
     github_app_slug: str | None = None
     llm_configured: bool

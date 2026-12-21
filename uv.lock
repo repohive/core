@@ -2753,6 +2753,8 @@ source = { editable = "packages/db" }
 dependencies = [
     { name = "alembic" },
     { name = "asyncpg" },
+    { name = "cryptography" },
+    { name = "pydantic" },
     { name = "repohive-contracts" },
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
@@ -2761,6 +2763,8 @@ dependencies = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.14" },
     { name = "asyncpg", specifier = ">=0.30" },
+    { name = "cryptography" },
+    { name = "pydantic", specifier = ">=2" },
     { name = "repohive-contracts", editable = "packages/contracts" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.36,<2.1" },
 ]

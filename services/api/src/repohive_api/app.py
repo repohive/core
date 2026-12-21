@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 from importlib.metadata import version
 
 import httpx
@@ -10,7 +11,8 @@ from fastapi.responses import JSONResponse
 from repohive_billing import StripeBillingService
 from repohive_contracts import Mode
 from repohive_contracts.workflow import JournalSeq
-from repohive_db import Base, Database, RunStep, Tenant, WorkspaceSettings
+from repohive_db import Base, Database, RunStep, Tenant
+from repohive_db.github_app import signing_credentials
 from repohive_github import InstallationTokens, RepoAccess
 from repohive_observability import configure_logging, configure_telemetry, correlation
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -21,7 +23,6 @@ from temporalio.client import Client
 from . import admin, auth, control_plane, mobile_push, routes, setup_routes, webhooks
 from .runs import dispatch
 from .runtime import ApiDependencies, MemoryStarter, TemporalStarter, scoped, tenant_ids
-from .security import decrypt_secret
 from .settings import ApiSettings
 
 
@@ -85,26 +86,14 @@ def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None
                 )
             async with httpx.AsyncClient(base_url="https://api.github.com") as client:
                 app.state.github_http = deps.github_http_client or client
-                secret_key = settings.repohive_secret_key.get_secret_value()
-
-                async def _resolve_github_app(tenant_id):
-                    async with db.tenant_session(tenant_id) as ts:
-                        ws = await ts.get(WorkspaceSettings, tenant_id)
-                        if not ws or not ws.github_app_id or not ws.github_private_key_enc:
-                            return None
-                        pem = decrypt_secret(
-                            secret_key, tenant_id, "github_private_key", ws.github_private_key_enc
-                        )
-                        if not pem:
-                            return None
-                        return ws.github_app_id, pem
-
                 app.state.access = deps.repo_access or (
                     lambda i, r: RepoAccess(
-                        client,
+                        app.state.github_http,
                         InstallationTokens(
-                            client,
-                            credentials_resolver=lambda tid=i.tenant_id: _resolve_github_app(tid),
+                            app.state.github_http,
+                            credentials_resolver=partial(
+                                signing_credentials, db, settings, i.tenant_id
+                            ),
                         ),
                         i.github_id,
                         r.github_id,
@@ -191,7 +180,7 @@ def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(setup_routes.router)
-    app.include_router(setup_routes.manifest_callback_router)
+    app.include_router(setup_routes.callback_router)
     app.include_router(setup_routes.public)
     app.include_router(control_plane.router)
     app.include_router(mobile_push.router)
