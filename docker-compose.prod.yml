@@ -6,6 +6,16 @@
 #   docker compose -f docker-compose.prod.yml up -d --build
 #   docker compose -f docker-compose.prod.yml up -d --scale worker=3
 
+x-github-and-cookie-env: &github-and-cookie-env
+  GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+  GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-repohive}
+  GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
+  GITHUB_APP_PRIVATE_KEY_PATH: ${GITHUB_APP_PRIVATE_KEY_PATH:-}
+  GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:-}
+  GITHUB_APP_CLIENT_SECRET: ${GITHUB_APP_CLIENT_SECRET:-}
+  GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+  AUTH_COOKIE_DOMAIN: ${AUTH_COOKIE_DOMAIN:-}
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -49,13 +59,14 @@ services:
       - path: .env
         required: true
     environment:
+      <<: *github-and-cookie-env
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://repohive:${POSTGRES_PASSWORD}@postgres:5432/repohive}
       TEMPORAL_HOST: ${TEMPORAL_HOST:-temporal:7233}
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-repohive}
       SELF_HOSTED: ${SELF_HOSTED:-true}
       DASHBOARD_URL: ${DASHBOARD_URL:-https://platform.repohive.stashdev.com}
-      CORS_ORIGINS: ${CORS_ORIGINS:-["https://repohive.stashdev.com","https://platform.repohive.stashdev.com","https://docs.repohive.stashdev.com"]}
+      CORS_ORIGINS: ${CORS_ORIGINS:-["https://repohive.stashdev.com","https://platform.repohive.stashdev.com","https://admin.repohive.stashdev.com","https://docs.repohive.stashdev.com"]}
     ports:
       - "127.0.0.1:8000:8000"
 
@@ -73,6 +84,7 @@ services:
       - path: .env
         required: true
     environment:
+      <<: *github-and-cookie-env
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://repohive:${POSTGRES_PASSWORD}@postgres:5432/repohive}
       TEMPORAL_HOST: ${TEMPORAL_HOST:-temporal:7233}
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}

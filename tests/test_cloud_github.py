@@ -11,6 +11,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from pydantic import SecretStr
 from repohive_api.app import create_app
 from repohive_api.runtime import ApiDependencies
 from repohive_api.security import sign_state, verify_state
@@ -46,6 +47,11 @@ class GitHub:
             serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption(),
         ).decode()
+        self.account = {"login": "org", "type": "Organization"}
+        self.installations = [75, 76, 77, 80, 111, 222, 234]
+        self.user_pages = []
+        self.exchanges = []
+        self.unavailable_installations = set()
         self.issuers = []
         self.pages = []
         self.fail_page = None
@@ -55,7 +61,24 @@ class GitHub:
         ]
 
     def handle(self, req):
+        if req.url.path == "/login/oauth/access_token":
+            assert req.url.host == "github.com" and req.method == "POST"
+            data = json.loads(req.content)
+            self.exchanges.append(data)
+            if data["code"] == "expired":
+                return httpx.Response(200, json={"error": "bad_verification_code"})
+            return httpx.Response(200, json={"access_token": "user-token"})
+        assert req.url.host == "api.github.com"
         auth = req.headers["Authorization"].removeprefix("Bearer ")
+        if req.url.path == "/user/installations":
+            assert auth == "user-token" and req.url.params["per_page"] == "100"
+            page = int(req.url.params["page"])
+            self.user_pages.append(page)
+            ids = self.installations[(page - 1) * 100 : page * 100]
+            return httpx.Response(200, json={"installations": [{"id": i} for i in ids]})
+        if req.url.path == "/user":
+            assert auth == "user-token"
+            return httpx.Response(200, json={"login": "Owner", "email": "owner@example.org"})
         if req.url.path.startswith("/app/installations/"):
             self.issuers.append(
                 jwt.decode(auth, self.key.public_key(), algorithms=["RS256"])["iss"]
@@ -64,8 +87,10 @@ class GitHub:
                 assert req.method == "POST"
                 assert json.loads(req.content) == {"permissions": {"metadata": "read"}}
                 return httpx.Response(201, json={"token": "installation-token"})
+            if int(req.url.path.rsplit("/", 1)[1]) in self.unavailable_installations:
+                return httpx.Response(404)
             return httpx.Response(
-                200, json={"account": {"login": "org"}, "permissions": {"issues": "write"}}
+                200, json={"account": self.account, "permissions": {"issues": "write"}}
             )
         assert auth == "installation-token"
         assert req.url.path == "/installation/repositories"
@@ -88,6 +113,10 @@ async def cloud(tmp_path):
         github_app_private_key=gh.pem,
         github_webhook_secret="cloud-secret",
         github_app_slug="cloud-bot",
+        github_app_client_id="install-client",
+        github_app_client_secret="install-fixture",
+        github_oauth_client_id="login-client",
+        github_oauth_client_secret="login-fixture",
         api_public_url="https://api.example",
         dashboard_url="https://dashboard.example",
     )
@@ -120,6 +149,144 @@ def redirect(response, query):
     assert response.headers["location"] == f"https://dashboard.example/dashboard/setup?{query}"
 
 
+async def github_login(api, **params):
+    response = await api.get("/api/v1/auth/github/start", params=params)
+    state = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
+    response = await api.get(
+        "/api/v1/auth/github/callback", params={"code": "login", "state": state}
+    )
+    assert response.status_code == 302
+    return response
+
+
+async def test_no_code_requires_session_and_personal_github_identity(cloud):
+    api, gh, _ = cloud
+    await signup(api)
+    status = (await api.get(STATUS)).json()
+    state = parse_qs(urlsplit(status["github_install_url"]).query)["state"][0]
+    params = {"installation_id": 75, "state": state}
+    gh.account = {"login": "owner", "type": "User"}
+    redirect(await api.get(CALLBACK, params=params), "github_error=github_login_required")
+    api.cookies.clear()
+    redirect(await api.get(CALLBACK, params=params), "github_error=missing_session")
+    await github_login(api)
+    params = {"installation_id": 75}
+    gh.account["type"] = "Organization"
+    redirect(await api.get(CALLBACK, params=params), "github_error=install_oauth_required")
+    gh.account = {"login": "another-owner", "type": "User"}
+    redirect(await api.get(CALLBACK, params=params), "github_error=installation_access_denied")
+    assert not gh.pages
+    assert (await api.get(STATUS)).json()["github_installations"] == []
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_install_oauth_credentials_and_pagination(cloud, fallback):
+    api, gh, app = cloud
+    if fallback:
+        app.state.settings.github_app_client_id = ""
+        app.state.settings.github_app_client_secret = SecretStr("")
+    await signup(api)
+    gh.installations = list(range(1, 102))
+    gh.repos = []
+    params = {"installation_id": 102, "code": "authorized"}
+    redirect(await api.get(CALLBACK, params=params), "github_error=installation_access_denied")
+    assert (await api.get(STATUS)).json()["github_installations"] == []
+    assert gh.user_pages == [1, 2] and not gh.pages
+    params["installation_id"] = 101
+    redirect(await api.get(CALLBACK, params=params), "github_installed=1&repos=0")
+    assert gh.user_pages == [1, 2, 1, 2]
+    prefix = "login" if fallback else "install"
+    assert (
+        gh.exchanges
+        == [
+            {
+                "code": "authorized",
+                "client_id": f"{prefix}-client",
+                "client_secret": f"{prefix}-fixture",
+                "redirect_uri": "https://api.example" + CALLBACK,
+            }
+        ]
+        * 2
+    )
+
+
+async def test_invalid_oauth_code_never_falls_back_to_account_login(cloud):
+    api, gh, app = cloud
+    await github_login(api)
+    gh.account = {"login": "Owner", "type": "User"}
+    params = {"installation_id": 75, "code": "expired"}
+    redirect(await api.get(CALLBACK, params=params), "github_error=install_oauth_failed")
+    app.state.settings.github_app_client_secret = SecretStr("")
+    redirect(await api.get(CALLBACK, params=params), "github_error=install_oauth_unconfigured")
+    assert not gh.pages and not gh.user_pages
+    assert (await api.get(STATUS)).json()["github_installations"] == []
+
+
+async def test_login_return_destinations(cloud):
+    api, _, app = cloud
+    dashboard = app.state.settings.dashboard_url
+    admin = "https://admin.example"
+    app.state.settings.cors_origins = [admin]
+    for path, expected in [
+        ("/dashboard/settings?tab=github#app", dashboard + "/dashboard/settings?tab=github#app"),
+        (dashboard + "/welcome", dashboard + "/welcome"),
+        (admin + "/tenants?q=demo", admin + "/tenants?q=demo"),
+        ("https://ADMIN.example:443/a", admin + "/a"),
+    ]:
+        assert (await github_login(api, return_to=path)).headers["location"] == expected
+
+    for invalid in [
+        "//elsewhere.example",
+        "///elsewhere.example",
+        r"/\elsewhere.example",
+        "/%5celsewhere.example",
+        "/%2felsewhere.example",
+        "https://elsewhere.example/",
+        "https://admin.example.elsewhere.example",
+        "https://admin.example@elsewhere.example",
+        "https://elsewhere.example@admin.example",
+        "https://admin.example:444",
+        "http://admin.example",
+        "https://[invalid",
+        "javascript:alert(1)",
+        "https:\n//admin.example",
+        " dashboard",
+        "relative",
+    ]:
+        assert (await github_login(api, return_to=invalid)).headers[
+            "location"
+        ] == dashboard + "/dashboard"
+    assert (await github_login(api, next_path="/legacy")).headers[
+        "location"
+    ] == dashboard + "/legacy"
+
+
+async def test_shared_cookie_login_and_logout(cloud):
+    api, _, app = cloud
+    api.base_url = "https://platform.example.org"
+    settings = app.state.settings
+    settings.dashboard_url = str(api.base_url).rstrip("/")
+    settings.auth_cookie_domain = ".example.org"
+    admin = "https://admin.example.org"
+    settings.cors_origins = [admin]
+    login = await github_login(api, return_to=admin + "/tenants")
+    assert login.headers["location"] == admin + "/tenants"
+    assert (await api.get(admin + "/api/v1/auth/me")).status_code == 200
+    logout = await api.post(admin + "/api/v1/auth/logout")
+    for response in (login, logout):
+        cookie = response.headers["set-cookie"].lower()
+        assert all(
+            flag in cookie
+            for flag in ("domain=.example.org", "path=/", "httponly", "secure", "samesite=lax")
+        )
+    assert "max-age=0" in logout.headers["set-cookie"].lower()
+    assert "repohive_session" not in api.cookies
+    assert (await api.get("/api/v1/auth/me")).status_code == 401
+    settings.auth_cookie_domain = None
+    assert "domain=" not in (await github_login(api)).headers["set-cookie"].lower()
+    assert (await api.get(admin + "/api/v1/auth/me")).status_code == 401
+
+
 async def test_install_status_sync_and_cross_tenant_conflict(cloud):
     api, gh, app = cloud
     tid = await signup(api)
@@ -139,8 +306,7 @@ async def test_install_status_sync_and_cross_tenant_conflict(cloud):
         "tenant_id": str(tid),
         "kind": "github_install",
     }
-    params = {"installation_id": 75, "state": state}
-    api.cookies.clear()
+    params = {"installation_id": 75, "state": state, "code": "authorized"}
     redirect(await api.get(CALLBACK, params=params), "github_installed=1&repos=101")
     assert gh.pages == [1, 2] and gh.issuers == ["100", "100"]
 
@@ -154,11 +320,16 @@ async def test_install_status_sync_and_cross_tenant_conflict(cloud):
     redirect(await api.get(CALLBACK, params=params), "github_installed=1&repos=101")
 
     other = await signup(api)
+    redirect(await api.get(CALLBACK, params=params), "github_error=workspace_mismatch")
     redirect(
-        await api.get(CALLBACK, params={"installation_id": 75}), "github_error=installation_in_use"
+        await api.get(CALLBACK, params={"installation_id": 75, "code": "authorized"}),
+        "github_error=installation_in_use",
     )
     assert (await api.get(STATUS)).json()["github_installations"] == []
-    assert (await api.post(SYNC)).json() == {"installations": 0, "synced_repos": 0}
+    assert (await api.post(SYNC, json={"installation_id": 75})).json() == {
+        "installations": 0,
+        "synced_repos": 0,
+    }
     async with app.state.db.tenant_session(tid) as s:
         repo = await s.scalar(
             select(Repository).where(Repository.tenant_id == tid, Repository.github_id == 1)
@@ -176,7 +347,9 @@ async def test_install_status_sync_and_cross_tenant_conflict(cloud):
 
 async def test_cookie_fallback_and_effective_sync_credentials(cloud):
     api, gh, app = cloud
-    tid = await signup(api)
+    await github_login(api)
+    tid = UUID((await api.get("/api/v1/auth/me")).json()["tenant"]["id"])
+    gh.account = {"login": "OWNER", "type": "User"}
     secret = app.state.settings.repohive_secret_key.get_secret_value()
     for state in (
         None,
@@ -192,7 +365,7 @@ async def test_cookie_fallback_and_effective_sync_credentials(cloud):
     assert status["connected_repo_count"] == 101
     assert status["github_configured"] and status["github_connected"]
     (install,) = status["github_installations"]
-    assert install == dict(id=install["id"], github_id=75, account_login="org", suspended_at=None)
+    assert install == dict(id=install["id"], github_id=75, account_login="OWNER", suspended_at=None)
     gh.repos.append(dict(id=102, full_name="org/new", private=True, default_branch="trunk"))
     assert (await api.post(SYNC)).json() == {"installations": 1, "synced_repos": 102}
     repos = (await api.get("/api/v1/repos")).json()
@@ -221,7 +394,7 @@ async def test_cookie_fallback_and_effective_sync_credentials(cloud):
 
 async def test_callback_errors_and_atomicity(cloud):
     api, gh, _ = cloud
-    params = {"installation_id": 80}
+    params = {"installation_id": 80, "code": "authorized"}
     redirect(await api.get(CALLBACK, params=params), "github_error=missing_session")
     redirect(
         await api.get(CALLBACK, params=params | {"setup_action": "request"}),
@@ -246,14 +419,19 @@ async def test_simultaneous_install_claims(cloud):
     api, gh, app = cloud
     gh.repos = []
     secret = app.state.settings.repohive_secret_key.get_secret_value()
-    states = []
+    requests = []
     for _ in range(2):
         tid = await signup(api)
-        states.append(sign_state(secret, {"kind": "github_install", "tenant_id": str(tid)}))
+        state = sign_state(secret, {"kind": "github_install", "tenant_id": str(tid)})
+        requests.append(
+            api.build_request(
+                "GET",
+                CALLBACK,
+                params={"installation_id": 234, "code": "authorized", "state": state},
+            )
+        )
     api.cookies.clear()
-    responses = await asyncio.gather(
-        *(api.get(CALLBACK, params={"installation_id": 234, "state": state}) for state in states)
-    )
+    responses = await asyncio.gather(*(api.send(req) for req in requests))
     assert all(r.status_code == 302 for r in responses)
     assert {urlsplit(r.headers["location"]).query for r in responses} == {
         "github_installed=1&repos=0",
@@ -279,9 +457,9 @@ async def test_webhook_routes_by_link_and_keeps_workspace_fallback(cloud):
     api, gh, _ = cloud
     await signup(api)
     gh.repos = []
-    await api.get(CALLBACK, params={"installation_id": 111})
+    await api.get(CALLBACK, params={"installation_id": 111, "code": "authorized"})
     await signup(api)
-    await api.get(CALLBACK, params={"installation_id": 222})
+    await api.get(CALLBACK, params={"installation_id": 222, "code": "authorized"})
     await api.put("/api/v1/settings/github", json={"github_webhook_secret": "workspace-hook"})
     session = api.cookies["repohive_session"]
     api.cookies.clear()
@@ -310,3 +488,30 @@ async def test_webhook_routes_by_link_and_keeps_workspace_fallback(cloud):
     assert (await hook(api, "installation", event, "workspace-hook")).json() == {"status": "synced"}
     assert (await api.get(STATUS)).json()["github_installations"][0]["suspended_at"] is None
     assert (await hook(api, "installation", event, "wrong")).status_code == 401
+
+
+async def test_workspace_webhook_requires_own_app_to_introduce_installation(cloud):
+    api, gh, _ = cloud
+    await signup(api)
+    actor = {"id": 9, "type": "User", "login": "owner"}
+    event = {
+        "action": "created",
+        "sender": actor,
+        "installation": {"id": 75, "account": actor, "permissions": {}},
+    }
+    await api.put("/api/v1/settings/github", json={"github_webhook_secret": "workspace-hook"})
+    assert (await hook(api, "installation", event, "workspace-hook")).json() == {
+        "status": "ignored_unlinked"
+    }
+    await api.put(
+        "/api/v1/settings/github", json={"github_app_id": "42", "github_private_key_pem": gh.pem}
+    )
+    gh.unavailable_installations.add(75)
+    assert (await hook(api, "installation", event, "workspace-hook")).json() == {
+        "status": "ignored_unlinked"
+    }
+    assert (await api.post(SYNC)).json() == {"installations": 0, "synced_repos": 0}
+    event["installation"]["id"] = 76
+    assert (await hook(api, "installation", event, "workspace-hook")).json() == {"status": "synced"}
+    assert gh.issuers == ["42", "42"]
+    assert [i["github_id"] for i in (await api.get(STATUS)).json()["github_installations"]] == [76]

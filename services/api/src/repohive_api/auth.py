@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import secrets
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -64,7 +64,8 @@ def _set_session_cookie(response: Response, token: str, settings: ApiSettings) -
         value=token,
         httponly=True,
         samesite="lax",
-        secure=settings.dashboard_url.startswith("https://"),
+        secure=bool(settings.auth_cookie_domain) or settings.dashboard_url.startswith("https://"),
+        domain=settings.auth_cookie_domain or None,
         max_age=SESSION_TTL_DAYS * 86400,
         path="/",
     )
@@ -364,7 +365,15 @@ async def logout(request: Request, response: Response):
                     )
                 )
 
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    settings = request.app.state.settings
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        domain=settings.auth_cookie_domain or None,
+        secure=bool(settings.auth_cookie_domain) or settings.dashboard_url.startswith("https://"),
+        httponly=True,
+        samesite="lax",
+    )
     return LogoutResponse(status="logged_out")
 
 
@@ -411,8 +420,39 @@ async def me(request: Request):
     )
 
 
+def _oauth_destination(value: str | None, settings: ApiSettings) -> str:
+    dashboard = settings.dashboard_url.rstrip("/")
+    default = f"{dashboard}/dashboard"
+    if not isinstance(value, str) or not value or any(ord(c) <= 32 or ord(c) == 127 for c in value):
+        return default
+    decoded = unquote(value)
+    if "\\" in decoded or decoded.startswith("//"):
+        return default
+    if value.startswith("/"):
+        return dashboard + value
+    try:
+        target = urlsplit(value)
+    except ValueError:
+        return default
+    if target.scheme not in {"http", "https"} or not target.netloc or target.username is not None:
+        return default
+    default_port = ":443" if target.scheme == "https" else ":80"
+    authority = target.netloc.lower().removesuffix(default_port)
+    for allowed in (dashboard, *settings.cors_origins):
+        origin = urlsplit(allowed)
+        if target.scheme == origin.scheme and authority == origin.netloc.lower().removesuffix(
+            default_port
+        ):
+            return urlunsplit(
+                (origin.scheme, origin.netloc, target.path, target.query, target.fragment)
+            )
+    return default
+
+
 @router.get("/github/start")
-async def github_oauth_start(request: Request, next_path: str = Query(default="/dashboard")):
+async def github_oauth_start(
+    request: Request, next_path: str = Query(default="/dashboard"), return_to: str | None = None
+):
     settings = request.app.state.settings
     if (
         not settings.github_oauth_client_id
@@ -425,7 +465,10 @@ async def github_oauth_start(request: Request, next_path: str = Query(default="/
         )
     state = sign_state(
         settings.repohive_secret_key.get_secret_value(),
-        {"nonce": secrets.token_urlsafe(12), "next": next_path},
+        {
+            "nonce": secrets.token_urlsafe(12),
+            "next": _oauth_destination(return_to if return_to is not None else next_path, settings),
+        },
     )
     callback_url = f"{settings.api_public_url.rstrip('/')}/api/v1/auth/github/callback"
     params = urlencode(
@@ -439,10 +482,27 @@ async def github_oauth_start(request: Request, next_path: str = Query(default="/
     return RedirectResponse(f"https://github.com/login/oauth/authorize?{params}", status_code=302)
 
 
+async def exchange_github_code(
+    client: httpx.AsyncClient, client_id: str, client_secret: str, code: str, redirect_uri: str
+) -> str | None:
+    response = await client.post(
+        "https://github.com/login/oauth/access_token",
+        headers={"Accept": "application/json"},
+        json={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "code": code,
+            "redirect_uri": redirect_uri,
+        },
+    )
+    response.raise_for_status()
+    data = response.json()
+    token = data.get("access_token") if isinstance(data, dict) else None
+    return token if isinstance(token, str) else None
+
+
 @router.get("/github/callback")
-async def github_oauth_callback(
-    request: Request, code: str = Query(...), state: str = Query(...)
-):
+async def github_oauth_callback(request: Request, code: str = Query(...), state: str = Query(...)):
     settings = request.app.state.settings
     secret = settings.repohive_secret_key.get_secret_value()
     parsed = verify_state(secret, state)
@@ -455,23 +515,23 @@ async def github_oauth_callback(
         raise HTTPException(503, "GitHub OAuth is not configured")
 
     client: httpx.AsyncClient = request.app.state.github_http
-    token_resp = await client.post(
-        "https://github.com/login/oauth/access_token",
-        headers={"Accept": "application/json"},
-        json={
-            "client_id": settings.github_oauth_client_id,
-            "client_secret": settings.github_oauth_client_secret.get_secret_value(),
-            "code": code,
-        },
+    gh_token = await exchange_github_code(
+        client,
+        settings.github_oauth_client_id,
+        settings.github_oauth_client_secret.get_secret_value(),
+        code,
+        f"{settings.api_public_url.rstrip('/')}/api/v1/auth/github/callback",
     )
-    token_resp.raise_for_status()
-    gh_token = token_resp.json().get("access_token")
     if not gh_token:
         raise HTTPException(400, "GitHub OAuth exchange failed")
 
     headers = {"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json"}
-    profile = (await client.get("https://api.github.com/user", headers=headers)).json()
+    profile_response = await client.get("https://api.github.com/user", headers=headers)
+    profile_response.raise_for_status()
+    profile = profile_response.json()
     gh_login = profile.get("login")
+    if not isinstance(gh_login, str) or not gh_login:
+        raise HTTPException(400, "GitHub profile is missing a login")
     email = profile.get("email")
     if not email:
         emails = (await client.get("https://api.github.com/user/emails", headers=headers)).json()
@@ -521,11 +581,6 @@ async def github_oauth_callback(
             )
         )
 
-    next_path = parsed.get("next", "/dashboard")
-    if not isinstance(next_path, str) or not next_path.startswith("/"):
-        next_path = "/dashboard"
-    redirect = RedirectResponse(
-        f"{settings.dashboard_url.rstrip('/')}{next_path}", status_code=302
-    )
+    redirect = RedirectResponse(_oauth_destination(parsed.get("next"), settings), status_code=302)
     _set_session_cookie(redirect, token, settings)
     return redirect

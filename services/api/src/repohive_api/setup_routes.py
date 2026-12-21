@@ -25,12 +25,18 @@ from repohive_contracts import (
 )
 from repohive_contracts.config import AgentPolicy, AutoMergeRules, Triggers, Verification
 from repohive_contracts.core import Contract
-from repohive_db import ContactSubmission, GithubInstallation, Repository, WorkspaceSettings
+from repohive_db import ContactSubmission, GithubInstallation, Repository, User, WorkspaceSettings
 from repohive_db.github_app import github_app_credentials
 from sqlalchemy import select
 
-from .auth import compute_setup_status
-from .github_installations import GITHUB_API, app_headers, link_installation, sync_repositories
+from .auth import compute_setup_status, exchange_github_code
+from .github_installations import (
+    GITHUB_API,
+    app_headers,
+    link_installation,
+    sync_repositories,
+    user_has_installation,
+)
 from .runtime import Session, lookup, resolve_user_session, scoped, workspace_access
 from .security import (
     SESSION_COOKIE_NAME,
@@ -140,31 +146,61 @@ async def setup_status(request: Request, s: Session):
     return await compute_setup_status(s, request.app.state.settings)
 
 
-async def _install_tenant(request: Request, state: str | None) -> UUID | None:
+async def _installation_ownership_error(
+    request: Request, installation_id: int, account: dict, code: str | None
+) -> str | None:
     settings = request.app.state.settings
-    payload = verify_state(settings.repohive_secret_key.get_secret_value(), state or "")
-    if isinstance(payload, dict) and payload.get("kind") == "github_install":
-        try:
-            return UUID(str(payload.get("tenant_id")))
-        except ValueError:
-            pass
-    cookie = request.cookies.get(SESSION_COOKIE_NAME)
-    if cookie and await resolve_user_session(request, cookie):
-        return request.state.tenant_id
+    if code is not None:
+        client = request.app.state.github_http
+        client_id = settings.github_app_client_id
+        secret = settings.github_app_client_secret.get_secret_value()
+        if not client_id and not secret:
+            client_id = settings.github_oauth_client_id
+            secret = settings.github_oauth_client_secret.get_secret_value()
+        if not client_id or not secret:
+            return "install_oauth_unconfigured"
+        callback_url = f"{settings.api_public_url.rstrip('/')}/api/v1/github/install/callback"
+        token = await exchange_github_code(client, client_id, secret, code, callback_url)
+        if not token:
+            return "install_oauth_failed"
+        if not await user_has_installation(client, token, installation_id):
+            return "installation_access_denied"
+        return None
+
+    if account["type"] != "User":
+        return "install_oauth_required"
+    async with request.app.state.db.tenant_session(request.state.tenant_id) as s:
+        login = await s.scalar(select(User.github_login).where(User.id == request.state.user_id))
+    if not login:
+        return "github_login_required"
+    if login.lower() != account["login"].lower():
+        return "installation_access_denied"
     return None
 
 
 @callback_router.get("/github/install/callback", response_class=RedirectResponse, status_code=302)
 async def github_install_callback(
-    request: Request, installation_id: int, setup_action: str = "install", state: str | None = None
+    request: Request,
+    installation_id: int,
+    setup_action: str = "install",
+    state: str | None = None,
+    code: str | None = None,
 ):
     settings = request.app.state.settings
     target = f"{settings.dashboard_url.rstrip('/')}/dashboard/setup"
+
+    def reject(reason: str) -> RedirectResponse:
+        return RedirectResponse(f"{target}?github_error={reason}", status_code=302)
+
     if setup_action == "request":
-        return RedirectResponse(f"{target}?github_error=pending_approval", status_code=302)
-    tid = await _install_tenant(request, state)
-    if tid is None:
-        return RedirectResponse(f"{target}?github_error=missing_session", status_code=302)
+        return reject("pending_approval")
+    cookie = request.cookies.get(SESSION_COOKIE_NAME)
+    if not cookie or not await resolve_user_session(request, cookie):
+        return reject("missing_session")
+    tid = request.state.tenant_id
+    payload = verify_state(settings.repohive_secret_key.get_secret_value(), state or "")
+    if payload and payload.get("kind") == "github_install" and payload.get("tenant_id") != str(tid):
+        return reject("workspace_mismatch")
 
     client = request.app.state.github_http
     try:
@@ -174,17 +210,20 @@ async def github_install_callback(
         )
         resp.raise_for_status()
         metadata = resp.json()
+        error = await _installation_ownership_error(
+            request, installation_id, metadata["account"], code
+        )
+        if error:
+            return reject(error)
         async with request.app.state.db.tenant_session(tid) as s:
             install = await link_installation(
                 s, installation_id, metadata["account"]["login"], metadata["permissions"]
             )
             if install is None:
-                return RedirectResponse(
-                    f"{target}?github_error=installation_in_use", status_code=302
-                )
+                return reject("installation_in_use")
             count = await sync_repositories(s, client, headers, install)
     except (httpx.HTTPError, InvalidKeyError, ValueError, KeyError, TypeError):
-        return RedirectResponse(f"{target}?github_error=github_api", status_code=302)
+        return reject("github_api")
     return RedirectResponse(f"{target}?github_installed=1&repos={count}", status_code=302)
 
 

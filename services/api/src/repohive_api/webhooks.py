@@ -4,6 +4,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Header, HTTPException, Request
+from jwt.exceptions import InvalidKeyError
 from pydantic import ValidationError
 from repohive_contracts import (
     WEBHOOK_MODELS,
@@ -34,6 +35,7 @@ from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from .github_installations import GITHUB_API, app_headers
 from .runs import dispatch, queue_run
 from .runtime import scoped, tenant_ids
 from .security import decrypt_secret
@@ -41,13 +43,30 @@ from .security import decrypt_secret
 router = APIRouter()
 
 
-async def sync_installation(s, event):
+async def sync_installation(s, event, request: Request, *, hosted_app_configured: bool) -> bool:
     tid = s.info["tenant_id"]
     info = event.installation
     install = await s.scalar(
         scoped(s, GithubInstallation).where(GithubInstallation.github_id == info.id)
     )
     if install is None:
+        if hosted_app_configured:
+            # A workspace chooses its own webhook secret. Before creating a link,
+            # require proof from its own App, never the shared Cloud credentials.
+            settings = request.app.state.settings
+            app = github_app_credentials(settings, await s.get(WorkspaceSettings, tid))
+            if app.source != "workspace" or app.app_id == settings.github_app_id:
+                return False
+            try:
+                headers = app_headers(app)
+            except (ValueError, InvalidKeyError) as exc:
+                raise HTTPException(502, "Invalid workspace GitHub App credentials") from exc
+            response = await request.app.state.github_http.get(
+                f"{GITHUB_API}/app/installations/{info.id}", headers=headers
+            )
+            if response.status_code in (403, 404):
+                return False
+            response.raise_for_status()
         install = GithubInstallation(tenant_id=tid, github_id=info.id)
         s.add(install)
     install.account_login, install.permissions = info.account.login, info.permissions
@@ -81,6 +100,7 @@ async def sync_installation(s, event):
             item.full_name,
             item.private,
         )
+    return True
 
 
 async def trigger(s, request, event_name, event, delivery):
@@ -290,8 +310,10 @@ async def github(
             except ValidationError as exc:
                 raise HTTPException(422, "Invalid event payload") from exc
             if isinstance(event, (InstallationPayload, InstallationRepositoriesPayload)):
-                await sync_installation(s, event)
-                response = {"status": "synced"}
+                synced = await sync_installation(
+                    s, event, request, hosted_app_configured=server.configured
+                )
+                response = {"status": "synced" if synced else "ignored_unlinked"}
             else:
                 delivery = await s.get(WebhookDelivery, delivery_id)
                 try:

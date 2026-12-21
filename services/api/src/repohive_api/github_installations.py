@@ -20,6 +20,26 @@ def app_headers(app: GitHubAppCredentials) -> dict[str, str]:
     return {"Authorization": f"Bearer {app_jwt(app.app_id, app.private_key)}"}
 
 
+async def user_has_installation(client: httpx.AsyncClient, token: str, github_id: int) -> bool:
+    page = 1
+    while True:
+        response = await client.get(
+            f"{GITHUB_API}/user/installations",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            params={"page": page, "per_page": 100},
+        )
+        response.raise_for_status()
+        data = response.json()
+        installations = data["installations"]
+        if any(item["id"] == github_id for item in installations):
+            return True
+        if "next" not in response.links and (
+            len(installations) < 100 or page * 100 == data.get("total_count")
+        ):
+            return False
+        page += 1
+
+
 def _insert(s: AsyncSession, model):
     return (pg_insert if s.get_bind().dialect.name == "postgresql" else sqlite_insert)(model)
 

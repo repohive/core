@@ -86,8 +86,56 @@ docker compose -f docker-compose.prod.yml up -d --scale worker=3
 
 See [`docs.repohive.stashdev.com/self-hosting`](https://docs.repohive.stashdev.com/self-hosting) for the full Caddyfile, firewall, and GitHub App setup guide.
 
+## Cloud and self-hosted configuration
+
+`SELF_HOSTED=true` (the Compose default) bypasses Stripe billing and plan enforcement. Workspace owners can create their own GitHub App through the setup wizard or enter its credentials in Settings. Set `SELF_HOSTED=false` for Cloud, configure the shared GitHub App below, and set `DEV_AUTH=false`. Set a strong `REPOHIVE_SECRET_KEY` shared by the API and workers for signed state and workspace secrets.
+
+| Setting | Purpose |
+| --- | --- |
+| `GITHUB_APP_ID`, `GITHUB_APP_SLUG` | Numeric GitHub App ID for signing requests and public slug for the installation link. |
+| `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_PRIVATE_KEY_PATH` | Supply the PEM inline (actual or escaped newlines), or mount the PEM in both API and worker and supply its container path. The inline value takes precedence. |
+| `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` | OAuth credential pair from the hosted GitHub App used to verify installation access. If both are empty, the API uses the sign-in credential pair, which must then belong to the same GitHub App. |
+| `GITHUB_WEBHOOK_SECRET` | Shared secret configured on the hosted App for verifying webhook deliveries. |
+| `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` | OAuth credentials for user sign-in. Register `{API_PUBLIC_URL}/api/v1/auth/github/callback` on the sign-in app. |
+| `STRIPE_API_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICES` | Cloud billing API key, signing secret for `/api/v1/billing/webhook`, and JSON mapping of plan names such as `PRO` and `TEAM` to Stripe price IDs. |
+
+### One-click Cloud GitHub App installation
+
+1. In the hosted GitHub App settings, enable **Request user authorization (OAuth) during installation**. Set both the **Setup URL** and the **first Callback URL** to `https://platform.repohive.stashdev.com/api/v1/github/install/callback`. GitHub uses the first callback URL for authorization during installation. [GitHub installation authorization](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#generating-a-user-access-token-when-a-user-installs-your-app)
+2. Set the webhook URL to `https://platform.repohive.stashdev.com/webhooks/github` and enter the matching webhook secret. Route both `/api/*` and `/webhooks/github` to the API. For other deployments, substitute the public API origin.
+3. Sign in to the workspace, open **Dashboard → Setup**, and follow the GitHub installation link. Select the account and repositories on GitHub and authorize the App. Keep the workspace session active through the callback.
+
+The callback checks App visibility, exchanges the OAuth code, and pages through `GET /user/installations` with the user token. Without a code, only a personal installation whose account login matches the session user's GitHub-verified login (case-insensitive) can be linked. An organization installation requires OAuth. The database enforces one workspace per installation, and **Sync** refreshes only active links in the current workspace. When the hosted App is configured, a workspace-signed webhook can introduce a new link only after GitHub confirms the installation belongs to that workspace's own App.
+
+On success the callback redirects to `/dashboard/setup?github_installed=1&repos=<count>` on `DASHBOARD_URL`. The setup page can use the `github_error` query parameter to display the following outcomes.
+
+| `github_error` | Meaning and recovery |
+| --- | --- |
+| `pending_approval` | Ask a GitHub organization owner to approve the installation request. |
+| `missing_session` | Sign in and restart installation from the workspace. |
+| `workspace_mismatch` | The installation started in another workspace. Open Setup in the intended workspace and start again. |
+| `install_oauth_required` | Enable installation-time user authorization on the App and authorize the installation. |
+| `install_oauth_unconfigured` | Configure a complete App OAuth credential pair. |
+| `install_oauth_failed` | GitHub did not issue a user token. Check the credentials and restart installation for a fresh code. |
+| `github_login_required` | Sign in via GitHub to verify the personal account login, or use installation-time OAuth. |
+| `installation_access_denied` | The authorizing user lacks access to this installation, or the personal account login differs. Retry with the owning account. |
+| `installation_in_use` | The installation already belongs to another workspace. Open its existing workspace. |
+| `github_api` | GitHub lookup or repository sync failed. Check the App credentials and retry. |
+
+### Super-admin API and admin subdomain
+
 The API grants super-admin access to signed-in accounts matching `REPOHIVE_ADMIN_LOGINS`
 (GitHub usernames) or `REPOHIVE_ADMIN_EMAILS`. Both accept a comma-separated string or a JSON
 list, ignore case and surrounding whitespace, and default to empty. Password signup does not
 verify email ownership, so only allowlist addresses of existing accounts whose ownership you
 have confirmed.
+
+`GET /api/v1/auth/me` returns `is_admin`. The API enforces the allowlist on every `/api/v1/admin/*` request, including the instance overview, tenant and repository controls, contacts, runs, cancellations, and audit logs.
+
+For the hosted admin console, serve `admin.repohive.stashdev.com` over HTTPS. Set `DASHBOARD_URL` and `API_PUBLIC_URL` to `https://platform.repohive.stashdev.com`, add both full HTTPS origins to the `CORS_ORIGINS` JSON array, and set `AUTH_COOKIE_DOMAIN=.repohive.stashdev.com`. All subdomains within that cookie domain must be trusted. Send admin API requests with credentials. To start login, navigate to the platform's OAuth start endpoint with the admin destination URL-encoded.
+
+```text
+https://platform.repohive.stashdev.com/api/v1/auth/github/start?return_to=https%3A%2F%2Fadmin.repohive.stashdev.com%2F
+```
+
+The signed login state carries the destination. A path starting with a single slash opens on the dashboard. An absolute URL must match a configured dashboard or CORS origin. Invalid destinations fall back to `/dashboard`. Login and logout use the same cookie domain and path with `HttpOnly` and `SameSite=Lax`. Shared-domain cookies require HTTPS. Leave `AUTH_COOKIE_DOMAIN` empty for host-only cookies on localhost or a single-host deployment.

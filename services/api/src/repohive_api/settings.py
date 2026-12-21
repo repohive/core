@@ -13,12 +13,15 @@ class ApiSettings(BaseSettings, GitHubAppSettings):
     temporal_host: str | None = "localhost:7233"
     temporal_namespace: str = "default"
     temporal_task_queue: str = "repohive"
+    github_app_client_id: str = ""
+    github_app_client_secret: SecretStr = SecretStr("")
     github_oauth_client_id: str = ""
     github_oauth_client_secret: SecretStr = SecretStr("")
     stripe_api_key: SecretStr = SecretStr("")
     stripe_webhook_secret: SecretStr = SecretStr("")
     stripe_prices: dict[Plan, str] = {}
     dashboard_url: str = "http://localhost:3000"
+    auth_cookie_domain: str | None = None
     api_public_url: str = "http://localhost:8000"
     self_hosted: bool = False
     repohive_env: str = "development"
