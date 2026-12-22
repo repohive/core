@@ -1,0 +1,18 @@
+{
+  "core": {
+    "commit": "2f46e101584522a70464bd851a115b5dc245a1fe",
+    "tree": "7e40e80cfef5377d1a33304a1527ba3872866d16"
+  },
+  "platform": {
+    "commit": "40abeac0a0a85c161231a24c0471e7e65411dc14",
+    "tree": "9bc6e2b203608faffee3577e316d9cc0ad2b1d8b"
+  },
+  "docs": {
+    "commit": "c8d3f3f978f30739979d975be72b07ce490b2caa",
+    "tree": "3c30fa1dc97b5118e1173d0c35abc4cf2f0e022c"
+  },
+  "site": {
+    "commit": "2a3581873e9911789793df6849dfbb938f8587eb",
+    "tree": "7e4eca91ee5760997045978d626ffa4cc249d41a"
+  }
+}
