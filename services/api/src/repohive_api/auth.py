@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import re
 import secrets
+from typing import Annotated
 from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, Security
 from fastapi.responses import RedirectResponse
+from fastapi.security import APIKeyCookie
 from pydantic import Field
 from repohive_contracts import (
     AuthResponseDTO,
@@ -34,7 +36,7 @@ from repohive_db.github_app import github_app_credentials
 from sqlalchemy import delete, func, select
 
 from .control_plane import seed_dev_workspace_data
-from .runtime import authenticate, is_superadmin
+from .runtime import authenticate, is_superadmin, resolve_user_session
 from .security import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_DAYS,
@@ -375,6 +377,57 @@ async def logout(request: Request, response: Response):
         samesite="lax",
     )
     return LogoutResponse(status="logged_out")
+
+
+class WorkspaceSessionDTO(Contract):
+    user_id: UUID
+    tenant_id: UUID
+
+
+workspace_cookie = APIKeyCookie(
+    name=SESSION_COOKIE_NAME, scheme_name="WorkspaceCookie", auto_error=False
+)
+
+
+def _single_session_cookie(request: Request, token: str) -> bool:
+    raw = ";".join(request.headers.getlist("cookie"))
+    if len(raw) > 8192 or any(c in raw for c in "\r\n,"):
+        return False
+    if not re.fullmatch(r"rs_[a-f0-9]{32}_[A-Za-z0-9_-]{43}", token):
+        return False
+    # Framework cookie dictionaries can silently collapse duplicate names.
+    matches = [
+        part.strip()
+        for part in raw.split(";")
+        if part.partition("=")[0].strip() == SESSION_COOKIE_NAME
+    ]
+    return matches == [f"{SESSION_COOKIE_NAME}={token}"]
+
+
+@router.get(
+    "/session",
+    response_model=WorkspaceSessionDTO,
+    responses={401: {"description": "Missing or invalid workspace session"}},
+)
+async def workspace_session(
+    request: Request,
+    response: Response,
+    token: Annotated[str | None, Security(workspace_cookie)],
+):
+    # A navigation check requires one user cookie. Do not fall back to dev
+    # authentication, a service bearer or any caller-supplied identity.
+    headers = {"Cache-Control": "private, no-store", "Vary": "Cookie, Authorization"}
+    if (
+        "authorization" in request.headers
+        or not token
+        or not _single_session_cookie(request, token)
+        or not await resolve_user_session(request, token)
+        or not request.state.user_id.int
+        or not request.state.tenant_id.int
+    ):
+        raise HTTPException(401, "A valid workspace session is required", headers=headers)
+    response.headers.update(headers)
+    return WorkspaceSessionDTO(user_id=request.state.user_id, tenant_id=request.state.tenant_id)
 
 
 @router.get("/me", response_model=AuthResponseDTO, dependencies=[Depends(authenticate)])
