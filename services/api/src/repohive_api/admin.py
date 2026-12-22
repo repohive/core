@@ -27,6 +27,12 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from temporalio.service import RPCError, RPCStatusCode
 
+from .repo_activation import (
+    check_activation,
+    locked_repository,
+    locked_repository_grant,
+    locked_workspace,
+)
 from .runtime import require_superadmin, scoped, tenant_ids
 
 router = APIRouter(
@@ -515,10 +521,16 @@ async def update_tenant(request: Request, tenant_id: UUID, data: TenantPatch) ->
 async def update_repo(request: Request, repo_id: UUID, data: RepoPatch) -> Repo:
     for tid in await all_tenants(request):
         async with request.app.state.db.tenant_session(tid) as s:
-            repo = await s.scalar(
-                scoped(s, Repository).where(Repository.id == repo_id).with_for_update()
+            repo_id_in_scope = await s.scalar(
+                scoped(s, Repository).where(Repository.id == repo_id).with_only_columns(Repository.id)
             )
-            if repo is not None:
+            if repo_id_in_scope is not None:
+                tenant = await locked_workspace(s)
+                if data.enabled:
+                    repo, installation = await locked_repository_grant(s, repo_id)
+                    await check_activation(request, s, tenant, repo, installation)
+                else:
+                    repo = await locked_repository(s, repo_id)
                 audit(
                     s,
                     request,

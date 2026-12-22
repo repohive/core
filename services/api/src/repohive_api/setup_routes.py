@@ -37,6 +37,13 @@ from .github_installations import (
     sync_repositories,
     user_has_installation,
 )
+from .repo_activation import (
+    check_activation,
+    locked_repository_grant,
+    locked_workspace,
+    require_repo_manager,
+    require_repo_manager_user,
+)
 from .runtime import Session, lookup, resolve_user_session, scoped, workspace_access
 from .security import (
     SESSION_COOKIE_NAME,
@@ -202,6 +209,16 @@ async def github_install_callback(
     if payload and payload.get("kind") == "github_install" and payload.get("tenant_id") != str(tid):
         return reject("workspace_mismatch")
 
+    # Finish the scoped manager check before reading provider metadata or
+    # exchanging any authorization code. The writer repeats it under lock.
+    async with request.app.state.db.tenant_session(tid) as s:
+        try:
+            await require_repo_manager(request, s)
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            return reject("repo_manage_required")
+
     client = request.app.state.github_http
     try:
         headers = app_headers(github_app_credentials(settings))
@@ -216,6 +233,13 @@ async def github_install_callback(
         if error:
             return reject(error)
         async with request.app.state.db.tenant_session(tid) as s:
+            await locked_workspace(s)
+            try:
+                await require_repo_manager(request, s, final=True)
+            except HTTPException as exc:
+                if exc.status_code != 403:
+                    raise
+                return reject("repo_manage_required")
             install = await link_installation(
                 s, installation_id, metadata["account"]["login"], metadata["permissions"]
             )
@@ -234,11 +258,15 @@ class GitHubSyncResult(Contract):
 
 @router.post("/setup/github-sync", response_model=GitHubSyncResult)
 async def github_sync(request: Request, s: Session):
+    await require_repo_manager(request, s)
+    await locked_workspace(s)
+    await require_repo_manager(request, s, final=True)
     installs = (
         await s.scalars(
             scoped(s, GithubInstallation)
             .where(GithubInstallation.suspended_at.is_(None))
             .order_by(GithubInstallation.github_id)
+            .with_for_update()
         )
     ).all()
     settings = request.app.state.settings
@@ -270,12 +298,21 @@ class GitHubManifestResponse(Contract):
 
 @router.post("/setup/github-manifest", response_model=GitHubManifestResponse)
 async def build_github_manifest(request: Request, s: Session, data: GitHubManifestRequest):
+    await require_repo_manager(request, s)
     settings = request.app.state.settings
     tid = s.info["tenant_id"]
     base_api = (data.public_url or settings.api_public_url).rstrip("/")
     state = sign_state(
         settings.repohive_secret_key.get_secret_value(),
-        {"tenant_id": str(tid), "kind": "github_manifest"},
+        {
+            "tenant_id": str(tid),
+            "kind": "github_manifest",
+            "issuer": (
+                {"kind": "user", "id": str(request.state.user_id)}
+                if request.state.user_id is not None
+                else {"kind": "trusted_default"}
+            ),
+        },
     )
     manifest = {
         "name": data.app_name,
@@ -309,6 +346,21 @@ async def build_github_manifest(request: Request, s: Session, data: GitHubManife
     )
 
 
+def _manifest_issuer(parsed: dict, default_tenant: UUID) -> tuple[UUID, UUID | None]:
+    # Existing state signing/MAC and expiry stay unchanged. Old unconsumed
+    # handoffs without an attributable issuer require a fresh setup.
+    try:
+        tid = UUID(parsed["tenant_id"])
+        issuer = parsed["issuer"]
+        if issuer == {"kind": "trusted_default"} and tid == default_tenant:
+            return tid, None
+        if isinstance(issuer, dict) and set(issuer) == {"kind", "id"} and issuer["kind"] == "user":
+            return tid, UUID(issuer["id"])
+    except (ValueError, AttributeError, KeyError, TypeError):
+        pass
+    raise HTTPException(400, "Restart GitHub App setup to verify the issuing workspace manager")
+
+
 @callback_router.get("/setup/github-manifest/callback")
 async def github_manifest_callback(
     request: Request, code: str = Query(...), state: str = Query(...)
@@ -318,7 +370,10 @@ async def github_manifest_callback(
     parsed = verify_state(secret, state)
     if parsed is None or parsed.get("kind") != "github_manifest":
         raise HTTPException(400, "Invalid or expired manifest state")
-    tid = UUID(parsed["tenant_id"])
+    tid, issuer = _manifest_issuer(parsed, settings.default_tenant_id)
+    if issuer is not None:
+        async with request.app.state.db.tenant_session(tid) as s:
+            await require_repo_manager_user(s, issuer)
 
     client: httpx.AsyncClient = request.app.state.github_http
     resp = await client.post(
@@ -334,6 +389,9 @@ async def github_manifest_callback(
     webhook_secret = payload.get("webhook_secret", "")
 
     async with request.app.state.db.tenant_session(tid) as s:
+        await locked_workspace(s)
+        if issuer is not None:
+            await require_repo_manager_user(s, issuer, final=True)
         ws = await _get_or_create_settings(s, tid)
         ws.github_app_id = app_id
         ws.github_app_slug = slug
@@ -364,6 +422,9 @@ class GitHubSettingsInput(Contract):
 
 @router.put("/settings/github", response_model=WorkspaceSettingsDTO)
 async def update_github_settings(request: Request, s: Session, data: GitHubSettingsInput):
+    await require_repo_manager(request, s)
+    await locked_workspace(s)
+    await require_repo_manager(request, s, final=True)
     tid = s.info["tenant_id"]
     ws = await _get_or_create_settings(s, tid)
     secret = request.app.state.settings.repohive_secret_key.get_secret_value()
@@ -605,6 +666,11 @@ async def deploy_bots(
             message=f"Preview generated for {len(files)} files in {repo.full_name}.",
         )
 
+    await require_repo_manager(request, s)
+    tenant = await locked_workspace(s)
+    await require_repo_manager(request, s, final=True)
+    repo, inst = await locked_repository_grant(s, repo_id)
+    await check_activation(request, s, tenant, repo, inst)
     repo.enabled = True
     ws = await _get_or_create_settings(s, tid)
     if data.self_dogfood:
@@ -614,17 +680,10 @@ async def deploy_bots(
     pr_url: str | None = None
     status = "configured_locally"
     message = (
-        f"Activated {len(data.agents)} bots on {repo.full_name}. "
-        "Connect a live GitHub App installation to open the setup PR automatically, "
-        "or commit the generated .agents/ files directly."
+        f"Repository {repo.full_name} was activated in RepoHive; the GitHub setup PR was not confirmed. "
+        "GitHub may have retained partial setup changes. Review the repository before retrying."
     )
 
-    inst = await s.scalar(
-        select(GithubInstallation).where(
-            GithubInstallation.tenant_id == tid,
-            GithubInstallation.id == repo.installation_id,
-        )
-    )
     if inst is not None:
         try:
             access = request.app.state.access(inst, repo)
@@ -636,8 +695,15 @@ async def deploy_bots(
                 headers=headers,
                 json={"ref": f"refs/heads/{branch}", "sha": base_sha},
             )
-            if ref_resp.status_code not in (200, 201, 422):
-                ref_resp.raise_for_status()
+            if ref_resp.status_code != 201:
+                raise ValueError("GitHub setup ref creation was not confirmed")
+            created_ref = ref_resp.json()
+            if not isinstance(created_ref, dict) or created_ref.get("ref") != f"refs/heads/{branch}":
+                raise ValueError("Unexpected GitHub setup ref")
+            ref_target = created_ref.get("object")
+            if (not isinstance(ref_target, dict) or ref_target.get("type") != "commit"
+                    or ref_target.get("sha") != base_sha):
+                raise ValueError("Unexpected GitHub setup ref target")
             for f in files:
                 encoded = base64.b64encode(f.content.encode("utf-8")).decode("ascii")
                 put_resp = await access.client.put(
@@ -649,7 +715,8 @@ async def deploy_bots(
                         "branch": branch,
                     },
                 )
-                put_resp.raise_for_status()
+                if put_resp.status_code not in (200, 201):
+                    raise ValueError("GitHub setup file write was not confirmed")
             pr_resp = await access.client.post(
                 f"{access.prefix}/pulls",
                 headers=headers,
@@ -665,11 +732,22 @@ async def deploy_bots(
                     ),
                 },
             )
-            pr_resp.raise_for_status()
+            if pr_resp.status_code != 201:
+                raise ValueError("GitHub setup PR creation was not confirmed")
             pr_data = pr_resp.json()
-            pr_url = pr_data.get("html_url") or f"https://github.com/{repo.full_name}/pulls"
+            candidate_url = pr_data.get("html_url") if isinstance(pr_data, dict) else None
+            uri = re.fullmatch(
+                r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)",
+                candidate_url if isinstance(candidate_url, str) else "",
+            )
+            if (uri is None or uri[1].casefold() != repo.full_name.casefold()
+                    or ("number" in pr_data and (
+                        type(pr_data["number"]) is not int or str(pr_data["number"]) != uri[2]
+                    ))):
+                raise ValueError("Unexpected GitHub setup PR URL")
+            pr_url = candidate_url
             status = "pr_opened"
-            message = f"Opened setup PR on {repo.full_name} and activated {len(data.agents)} bots."
+            message = f"Opened a setup PR on {repo.full_name}. RepoHive enabled the repository; the setup PR still needs review and merge."
         except (httpx.HTTPError, ValueError, KeyError, RuntimeError):
             pass
 

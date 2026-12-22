@@ -87,7 +87,14 @@ class GitHubFixture:
             ".agents/skills/triage.md": "Trusted base instructions",
         }
         if req.method != "GET":
-            self.writes.append((path, json.loads(req.content)))
+            payload = json.loads(req.content)
+            self.writes.append((path, payload))
+            if req.method == "POST" and path == "/git/refs":
+                return httpx.Response(
+                    201, json={"ref": payload["ref"], "object": {"type": "commit", "sha": payload["sha"]}}
+                )
+            if req.method == "POST" and path == "/pulls":
+                return httpx.Response(201, json={"number": 17, "html_url": "https://github.com/acme/project/pull/17"})
             result = {"id": 1}
         elif path == "":
             result = REPO

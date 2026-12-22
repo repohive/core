@@ -286,3 +286,52 @@ async def test_concurrent_slot_claim_and_retry(db):
             assert (await admit_run(session, runs[0].id, byok=False)).status == RunStatus.RUNNING
         with pytest.raises(PermissionError):
             await admit_run(session, runs[1].id, byok=False)
+
+
+async def test_over_cap_legacy_repository_set_holds_new_worker_claim_without_trimming(db):
+    from repohive_billing import admit_run
+    from repohive_billing.repository_quota import RepositoryLimitReached
+    from repohive_contracts import RunStatus
+
+    tid = uuid4()
+    async with db.tenant_session(tid) as s:
+        s.add(Tenant(id=tid, slug="legacy-repository-limit"))
+        await s.flush()
+        installation = GithubInstallation(tenant_id=tid, github_id=555, account_login="org", permissions={})
+        s.add(installation)
+        await s.flush()
+        repos = [
+            Repository(tenant_id=tid, installation_id=installation.id, github_id=i,
+                       full_name=f"org/r{i}", default_branch="main", is_private=False, enabled=True)
+            for i in range(1, 4)
+        ]
+        s.add_all(repos)
+        await s.flush()
+        queued, prior = (
+            AgentRun(tenant_id=tid, repo_id=repos[0].id, workflow_id=str(uuid4()), agent="fix",
+                     trigger="manual", base_sha="a" * 40, status=status)
+            for status in (RunStatus.QUEUED, RunStatus.RUNNING)
+        )
+        s.add_all([queued, prior])
+        await s.flush()
+        with pytest.raises(RepositoryLimitReached) as error:
+            await admit_run(s, queued.id, byok=False, is_self_hosted=False)
+        assert error.value.quota.active_repos == 3 and error.value.quota.max_repos == 2
+        assert queued.status == RunStatus.QUEUED
+        assert all(repo.enabled for repo in repos)
+        assert (await admit_run(s, prior.id, byok=False, is_self_hosted=False)).status == RunStatus.RUNNING
+
+        # No implicit cancellation. Once the selected set is valid and the prior
+        # worker has completed, the ordinary admission path can claim work.
+        repos[0].paused = True
+        repos[2].enabled = False
+        await s.flush()
+        assert (await admit_run(s, prior.id, byok=False, is_self_hosted=False)).status == RunStatus.RUNNING
+        prior.status = RunStatus.DONE
+        await s.flush()
+        with pytest.raises(PermissionError, match="Repository automation is paused"):
+            await admit_run(s, queued.id, byok=False, is_self_hosted=False)
+        assert queued.status == RunStatus.QUEUED and repos[0].enabled
+        repos[0].paused = False
+        await s.flush()
+        assert (await admit_run(s, queued.id, byok=False, is_self_hosted=False)).status == RunStatus.RUNNING

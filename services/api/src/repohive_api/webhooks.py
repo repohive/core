@@ -36,7 +36,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .github_installations import GITHUB_API, app_headers
-from .runs import dispatch, queue_run
+from .repo_activation import locked_workspace
+from .runs import dispatch, preflight_new_repository_run, queue_run
 from .runtime import scoped, tenant_ids
 from .security import decrypt_secret
 
@@ -45,9 +46,12 @@ router = APIRouter()
 
 async def sync_installation(s, event, request: Request, *, hosted_app_configured: bool) -> bool:
     tid = s.info["tenant_id"]
+    # Deliveries are deduplicated before this call. Fence installation and
+    # repository mutations with the same workspace row as activation/dispatch.
+    await locked_workspace(s)
     info = event.installation
     install = await s.scalar(
-        scoped(s, GithubInstallation).where(GithubInstallation.github_id == info.id)
+        scoped(s, GithubInstallation).where(GithubInstallation.github_id == info.id).with_for_update()
     )
     if install is None:
         if hosted_app_configured:
@@ -105,13 +109,14 @@ async def sync_installation(s, event, request: Request, *, hosted_app_configured
 
 async def trigger(s, request, event_name, event, delivery):
     repo = await s.scalar(scoped(s, Repository).where(Repository.github_id == event.repository.id))
-    if not repo or not repo.enabled:
+    if not repo or not repo.enabled or repo.paused:
         return None
     install = await s.scalar(
         scoped(s, GithubInstallation).where(GithubInstallation.id == repo.installation_id)
     )
     if install.github_id != event.installation.id or install.suspended_at:
         raise HTTPException(403, "Installation unavailable")
+    await preflight_new_repository_run(request, s)
     access = request.app.state.access(install, repo)
     subject = getattr(event, "pull_request", None) or getattr(event, "issue", None)
     kind, value = "event", event_name
@@ -321,7 +326,9 @@ async def github(
                 except PermissionError as exc:
                     rejection = HTTPException(403, str(exc))
                 except HTTPException as exc:
-                    if exc.status_code != 403:
+                    quota_hold = (exc.status_code == 409 and isinstance(exc.detail, dict)
+                                  and exc.detail.get("code") == "repo_limit_reached")
+                    if exc.status_code != 403 and not quota_hold:
                         raise
                     rejection = exc
                 else:

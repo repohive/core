@@ -284,7 +284,7 @@ async def signup(request: Request, response: Response, data: SignupInput):
             )
         )
         await s.flush()
-        if settings.seed_demo_data:
+        if settings.seed_demo_data and settings.repohive_env.lower() != "production":
             await seed_dev_workspace_data(s, actor_email=email)
         onboarding = await compute_setup_status(s, settings)
 
@@ -397,8 +397,7 @@ async def me(request: Request):
                     TenantMembership.tenant_id == tid, TenantMembership.user_id == user.id
                 )
             )
-            if membership:
-                role = membership.role
+            role = membership.role if membership else "member"
 
     if user is None:
         user_dto = UserDTO(
