@@ -11,17 +11,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
       - name: Sync workspace
-        run: uv sync --all-packages --dev
+        run: make install
+      - name: Require a reproducible Core schema
+        run: |
+          make openapi
+          git diff --exit-code -- packages/contracts/openapi.json
       - name: Ruff check
         run: uv run ruff check .
       - name: Import boundary check
         run: uv run lint-imports
       - name: Pytest
-        run: uv run pytest -q
+        env:
+          OPENAPI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: make test
       - name: Validate dogfooding .agents config
         run: |
           uv run python -c "
@@ -44,3 +53,44 @@ jobs:
         run: docker build -f infra/docker/Dockerfile.api -t repohive-api:ci .
       - name: Build Worker image
         run: docker build -f infra/docker/Dockerfile.worker -t repohive-worker:ci .
+
+  web-compose:
+    name: Check the pinned public consumers in production Compose
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: repohive/docs
+          ref: 2efadcd26de659c5101dd76f2e4d610df50de047
+          path: docs
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: repohive/site
+          ref: 7e7605783eb18cfc2e3926ef624887a583dc8ab4
+          path: site
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: repohive/platform
+          ref: 0846c9fd068ba82212cbf341f2fa64e64538c2ba
+          path: platform
+          persist-credentials: false
+      - name: Validate sibling contexts and build web images without starting services
+        working-directory: core
+        env:
+          POSTGRES_PASSWORD: compose-fixture-only
+          COMPOSE_PARALLEL_LIMIT: "1"
+        run: |
+          set -euo pipefail
+          printf "POSTGRES_PASSWORD=%s\n" "$POSTGRES_PASSWORD" > .env
+          docker compose -f docker-compose.prod.yml config --quiet
+          docker compose -f docker-compose.prod.yml build docs site platform
