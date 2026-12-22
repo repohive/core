@@ -1,0 +1,21 @@
+name: S0 clean image and Compose verification
+on:
+  pull_request:
+    branches: [s0]
+    paths:
+      - '.github/workflows/s0-clean-builds.yml'
+      - 'scripts/s0-clean-builds/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  clean-builds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact public S0 build contexts and dummy Compose
+        shell: bash
+        run: bash scripts/s0-clean-builds/check.sh
