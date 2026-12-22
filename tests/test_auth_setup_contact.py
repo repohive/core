@@ -1,10 +1,14 @@
 import json
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import httpx
+from repohive_api import auth
 from repohive_api.app import create_app
 from repohive_api.runtime import ApiDependencies, MemoryStarter
 from repohive_api.settings import ApiSettings
-from repohive_db import WorkspaceSettings
+from repohive_db import UserSession, WorkspaceSettings
+from sqlalchemy import update
 
 
 async def _make_app(tmp_path, *, github_http=None, repo_access=None):
@@ -94,6 +98,70 @@ async def test_auth_signup_login_me_logout_and_401(tmp_path):
         assert (
             await client.get("/api/v1/setup/status", headers={"Authorization": f"Bearer {token}"})
         ).status_code == 200
+
+
+async def test_cookie_session_projection_is_minimal_and_private(tmp_path, monkeypatch):
+    app = await _make_app(tmp_path)
+    path = "/api/v1/auth/session"
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://test", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        app.state.settings.dev_auth = True
+        assert (await client.get("/api/v1/auth/me")).status_code == 200
+        missing = await client.get(path)
+        assert missing.status_code == 401
+        assert missing.headers["cache-control"] == "private, no-store"
+        app.state.settings.dev_auth = False
+
+        credentials = {"email": "member@example.test", "password": "example-password"}
+        signup = await client.post("/api/v1/auth/signup", json={**credentials, "name": "Member"})
+        assert signup.status_code == 201
+        data = signup.json()
+        tid = data["tenant"]["id"]
+        token = signup.cookies["repohive_session"]
+        cookie = f"repohive_session={token}"
+        bearer = {"Authorization": f"Bearer {token}"}
+
+        async def no_onboarding(*args):
+            raise AssertionError("session checks must not assemble the workspace profile")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(auth, "compute_setup_status", no_onboarding)
+            verified = await client.get(path, headers={"Cookie": f"theme=dark; {cookie}"})
+        assert verified.status_code == 200
+        assert verified.json() == {"user_id": data["user"]["id"], "tenant_id": tid}
+        assert verified.headers["cache-control"] == "private, no-store"
+        assert "cookie" in verified.headers["vary"].lower()
+        assert "set-cookie" not in verified.headers
+
+        client.cookies.clear()
+        assert (await client.get("/api/v1/auth/me", headers=bearer)).status_code == 200
+        for headers in [
+            bearer,
+            {**bearer, "Cookie": cookie},
+            {"Cookie": f"{cookie}; {cookie}"},
+            {"Cookie": f"repohive_session=; {cookie}"},
+            {"Cookie": f"theme={'x' * 8200}; {cookie}"},
+            {"Cookie": "repohive_session=invalid"},
+            {"Cookie": cookie.replace(UUID(tid).hex, "1" * 32)},
+        ]:
+            invalid = await client.get(path, headers=headers)
+            assert invalid.status_code == 401
+            assert invalid.headers["cache-control"] == "private, no-store"
+            assert token not in invalid.text
+
+        await client.post("/api/v1/auth/logout", headers={"Cookie": cookie})
+        assert (await client.get(path, headers={"Cookie": cookie})).status_code == 401
+        assert (await client.post("/api/v1/auth/login", json=credentials)).status_code == 200
+        assert (await client.get(path)).status_code == 200
+        async with app.state.db.tenant_session(UUID(tid)) as session:
+            await session.execute(
+                update(UserSession)
+                .where(UserSession.tenant_id == UUID(tid))
+                .values(expires_at=datetime.now(UTC) - timedelta(seconds=10))
+            )
+        assert (await client.get(path)).status_code == 401
 
 
 async def test_encrypted_settings_manifest_and_llm_test(tmp_path):

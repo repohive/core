@@ -3949,6 +3949,27 @@
         "title": "WebhookDeliveryDTO",
         "type": "object"
       },
+      "WorkspaceSessionDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "tenant_id": {
+            "format": "uuid",
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "user_id": {
+            "format": "uuid",
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "tenant_id"
+        ],
+        "title": "WorkspaceSessionDTO",
+        "type": "object"
+      },
       "WorkspaceSettingsDTO": {
         "additionalProperties": false,
         "properties": {
@@ -4314,6 +4335,11 @@
       "HTTPBearer": {
         "scheme": "bearer",
         "type": "http"
+      },
+      "WorkspaceCookie": {
+        "in": "cookie",
+        "name": "repohive_session",
+        "type": "apiKey"
       }
     }
   },
@@ -5291,6 +5317,35 @@
           }
         ],
         "summary": "Me",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/session": {
+      "get": {
+        "operationId": "workspace_session_api_v1_auth_session_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSessionDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Missing or invalid workspace session"
+          }
+        },
+        "security": [
+          {
+            "WorkspaceCookie": []
+          }
+        ],
+        "summary": "Workspace Session",
         "tags": [
           "auth"
         ]
