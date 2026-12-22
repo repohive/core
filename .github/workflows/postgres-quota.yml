@@ -1,0 +1,114 @@
+name: PostgreSQL quota and RLS evidence
+
+on:
+  pull_request:
+    branches: [main, s0]
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-quota:
+    name: PostgreSQL quota, RLS and signed delivery
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Sync pinned workspace
+        run: uv sync --locked --all-packages --dev
+      - name: Verify exact tests in a disposable migrated PostgreSQL database
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch="$(mktemp -d "$RUNNER_TEMP/repohive-pg.XXXXXXXX")"
+          name="repohive-quota-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          container=""
+          cleanup() {
+            if [[ -n "$container" ]]; then docker rm -f -v "$container" >/dev/null 2>&1 || true; fi
+            rm -rf "$scratch"
+          }
+          trap cleanup EXIT
+          mkdir "$scratch/home"
+
+          # These fixed, synthetic credentials apply only to the isolated runner database.
+          # The bootstrap role never migrates data and is not given to the test runner.
+          container="$(docker run --rm --detach --name "$name" \
+            --publish 127.0.0.1::5432 \
+            --tmpfs /var/lib/postgresql/data:rw,nosuid,nodev,size=256m \
+            -e POSTGRES_USER=quota_bootstrap \
+            -e POSTGRES_PASSWORD=bootstrap-fixture-only \
+            -e POSTGRES_DB=postgres postgres:16-alpine)"
+          [[ "$container" =~ ^[0-9a-f]{64}$ ]]
+          for _ in {1..40}; do
+            if docker exec "$container" pg_isready -h 127.0.0.1 -U quota_bootstrap -d postgres >/dev/null 2>&1; then
+              break
+            fi
+            sleep .5
+          done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U quota_bootstrap -d postgres >/dev/null
+
+          docker exec -i "$container" psql -X -q -v ON_ERROR_STOP=1 -U quota_bootstrap -d postgres <<'SQL'
+          CREATE ROLE quota_fixture LOGIN PASSWORD 'owner-fixture-only'
+            NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+          CREATE DATABASE quota_fixture OWNER quota_fixture;
+          REVOKE CONNECT ON DATABASE quota_fixture FROM PUBLIC;
+          SQL
+
+          binding="$(docker port "$container" 5432/tcp)"
+          [[ "$binding" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]]
+          port="${BASH_REMATCH[1]}"
+          (( 10#$port > 0 && 10#$port <= 65535 ))
+          url="postgresql+asyncpg://quota_fixture:owner-fixture-only@127.0.0.1:$port/quota_fixture"
+          clean=(env -i "HOME=$scratch/home" PATH=/usr/bin:/bin LANG=C.UTF-8)
+
+          timeout --kill-after=5s 90s "${clean[@]}" "DATABASE_URL=$url" \
+            .venv/bin/alembic -c packages/db/alembic.ini upgrade head
+          timeout --kill-after=5s 20s "${clean[@]}" "DATABASE_URL=$url" \
+            .venv/bin/alembic -c packages/db/alembic.ini current --check-heads
+
+          proof="$(docker exec -i -e PGPASSWORD=owner-fixture-only "$container" \
+            psql -X -qAt -v ON_ERROR_STOP=1 -h 127.0.0.1 -U quota_fixture -d quota_fixture <<'SQL'
+          SELECT current_database() = 'quota_fixture'
+            AND current_user = 'quota_fixture'
+            AND session_user = current_user
+            AND NOT rolsuper AND NOT rolbypassrls AND NOT rolcreaterole AND NOT rolcreatedb
+            AND current_setting('row_security') = 'on'
+            AND (SELECT datdba = pg_roles.oid FROM pg_database WHERE datname = current_database())
+            AND (SELECT count(*) = 4 FROM pg_class
+                 WHERE relnamespace = 'public'::regnamespace
+                   AND relname IN ('tenants', 'github_installations', 'repositories', 'webhook_deliveries')
+                   AND relowner = pg_roles.oid AND relrowsecurity AND relforcerowsecurity)
+          FROM pg_roles WHERE rolname = current_user;
+          SQL
+          )"
+          test "$proof" = t
+
+          timeout --kill-after=5s 120s "${clean[@]}" "TEST_POSTGRES_URL=$url" \
+            .venv/bin/python -m pytest -q --junitxml="$scratch/result.xml" \
+            tests/test_db_billing.py::test_postgres_rls_owner_and_pool_reset \
+            tests/test_repo_quota_postgres.py::test_postgres_last_slot_downgrade_and_installation_writer_fences \
+            tests/test_repo_quota_postgres.py::test_postgres_two_signed_lifecycle_deliveries_do_not_upgrade_deadlock
+
+          "${clean[@]}" .venv/bin/python - "$scratch/result.xml" <<'PY'
+          import sys
+          from xml.etree import ElementTree as ET
+
+          expected = {
+              ("test_db_billing", "test_postgres_rls_owner_and_pool_reset"),
+              ("test_repo_quota_postgres", "test_postgres_last_slot_downgrade_and_installation_writer_fences"),
+              ("test_repo_quota_postgres", "test_postgres_two_signed_lifecycle_deliveries_do_not_upgrade_deadlock"),
+          }
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          observed = {(case.attrib["classname"].rsplit(".", 1)[-1], case.attrib["name"]) for case in cases}
+          if observed != expected or len(cases) != len(expected) or any(
+              case.find(kind) is not None for case in cases for kind in ("skipped", "error", "failure")
+          ):
+              raise SystemExit("Missing, duplicate, skipped or failing PostgreSQL evidence")
+          print("All 3 exact PostgreSQL checks passed; zero skipped.")
+          PY

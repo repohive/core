@@ -235,7 +235,7 @@ async def test_deploy_bots_dry_run_and_pr_creation(platform):
     ldata = live.json()
     assert ldata["dry_run"] is False
     assert ldata["status"] == "pr_opened"
-    assert ldata["pr_url"] is not None
+    assert ldata["pr_url"] == "https://github.com/acme/project/pull/17"
     assert ldata["self_dogfood"] is True
 
     status = (await api.get("/api/v1/setup/status")).json()

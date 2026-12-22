@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
@@ -16,10 +17,11 @@ from repohive_api.app import create_app
 from repohive_api.runtime import ApiDependencies
 from repohive_api.security import sign_state, verify_state
 from repohive_api.settings import ApiSettings
-from repohive_db import GithubInstallation, Repository
+from repohive_contracts import Plan
+from repohive_db import GithubInstallation, Repository, Tenant, TenantMembership, WorkspaceSettings
 from repohive_db.github_app import signing_credentials
 from repohive_worker.settings import WorkerSettings
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 CALLBACK = "/api/v1/github/install/callback"
 STATUS = "/api/v1/setup/status"
@@ -314,8 +316,12 @@ async def test_install_status_sync_and_cross_tenant_conflict(cloud):
         repo = await s.scalar(
             select(Repository).where(Repository.tenant_id == tid, Repository.github_id == 1)
         )
-        assert repo.enabled
-        repo.enabled = False
+        assert not repo.enabled
+        first_id = repo.id
+    known = next(repo for repo in (await api.get('/api/v1/repos')).json() if repo['id'] == str(first_id))
+    body = {k: v for k, v in known.items() if k not in {'id', 'tenant_id'}}
+    assert (await api.post('/api/v1/repos', json=body | {'enabled': True})).status_code == 200
+    assert (await api.patch(f'/api/v1/repos/{first_id}/activation', json={'enabled': False})).status_code == 200
     gh.repos[0].update(full_name="org/renamed", private=True, default_branch="trunk")
     redirect(await api.get(CALLBACK, params=params), "github_installed=1&repos=101")
 
@@ -345,6 +351,276 @@ async def test_install_status_sync_and_cross_tenant_conflict(cloud):
     ) == ("100", gh.pem)
 
 
+
+async def test_org_discovery_shared_quota_and_explicit_legacy_remediation(cloud, monkeypatch):
+    api, gh, app = cloud
+    tid = await signup(api)
+    redirect(await api.get(CALLBACK, params={"installation_id": 75, "code": "authorized"}),
+             "github_installed=1&repos=101")
+    gh.repos = [
+        dict(id=i, full_name=f"second/repo-{i}", private=i == 204, default_branch="main")
+        for i in range(201, 205)
+    ]
+    redirect(await api.get(CALLBACK, params={"installation_id": 76, "code": "authorized"}),
+             "github_installed=1&repos=4")
+    repos = {r["github_id"]: r for r in (await api.get("/api/v1/repos")).json()}
+    assert len(repos) == 105 and not any(r["enabled"] for r in repos.values())
+    status = (await api.get(STATUS)).json()
+    assert status["repos_total"] == 105 and status["repos_activated"] == 0
+
+    configured = []
+
+    def offline_access(installation, repo):
+        configured.append((installation.github_id, repo.github_id))
+        raise ValueError("Offline fixture: no GitHub writes available")
+
+    monkeypatch.setattr(app.state, "access", offline_access)
+
+    async def activate(r, *, preview=False):
+        return await api.post(
+            f"/api/v1/repos/{r['id']}/deploy-bots", json={"dry_run": preview, "agents": ["triage"]}
+        )
+
+    async def disable(r):
+        return await api.patch(f"/api/v1/repos/{r['id']}/activation", json={"enabled": False})
+
+    assert (await activate(repos[203], preview=True)).json()["status"] == "preview"
+    assert configured == []
+    chosen = [repos[i] for i in (1, 201, 202)]
+    outcomes = await asyncio.gather(*(activate(repo) for repo in chosen))
+    assert sorted(r.status_code for r in outcomes) == [200, 200, 409]
+    rejected, = [r for r in outcomes if r.status_code == 409]
+    assert rejected.json()["detail"] | {"message": None} == {
+        "code": "repo_limit_reached", "plan": "FREE", "max_repos": 2, "active_repos": 2,
+        "message": None,
+    }
+    assert len(configured) == 2
+    enabled = [r for r, result in zip(chosen, outcomes, strict=True) if result.status_code == 200]
+    rejected_repo, = [r for r, result in zip(chosen, outcomes, strict=True) if result.status_code == 409]
+    await api.post(f"/api/v1/repos/{enabled[0]['id']}/pause", json={"reason": "Testing pause"})
+    assert (await activate(rejected_repo)).status_code == 409
+    assert (await api.get(STATUS)).json()["repos_activated"] == 2
+    assert (await api.get("/api/v1/entitlements")).json()["usage"]["repos_count"] == 2
+    assert len(configured) == 2
+
+    # Simulate only the pre-fix legacy state in this isolated fixture.
+    async with app.state.db.tenant_session(tid) as s:
+        old = await s.get(Repository, UUID(rejected_repo["id"]))
+        old.enabled = True
+    assert (await api.get(STATUS)).json()["repos_activated"] == 3
+    assert (await activate(enabled[0])).status_code == 409
+    assert len(configured) == 2
+    assert (await disable(enabled[0])).json()["enabled"] is False
+    assert (await disable(enabled[0])).json()["enabled"] is False
+    assert (await api.patch(
+        f"/api/v1/repos/{enabled[0]['id']}/activation", json={"enabled": True}
+    )).status_code == 422
+    assert (await activate(repos[203])).status_code == 409
+    assert (await disable(enabled[1])).json()["enabled"] is False
+    private = await activate(repos[204])
+    assert private.status_code == 403
+    assert private.json()["detail"]["code"] == "private_repository_plan_required"
+    assert (await activate(repos[203])).status_code == 200
+
+    # Upgrading changes the authoritative ceiling and the private policy;
+    # no database read selects a different active set.
+    async with app.state.db.tenant_session(tid) as s:
+        tenant = await s.get(Tenant, tid)
+        tenant.plan = Plan.PRO
+    assert (await activate(repos[204])).status_code == 200
+    assert (await api.get("/api/v1/entitlements")).json()["usage"]["repos_count"] == 3
+    assert (await api.get("/api/v1/entitlements")).json()["limits"]["max_repos"] == 10
+
+    async with app.state.db.tenant_session(tid) as s:
+        member = await s.scalar(select(TenantMembership).where(TenantMembership.tenant_id == tid))
+        member.role = "viewer"
+    assert (await disable(repos[203])).status_code == 403
+    assert (await activate(enabled[0])).status_code == 403
+    before = len(configured)
+    other = await signup(api)
+    assert other != tid
+    assert (await disable(repos[203])).status_code == 404
+    assert (await api.get("/api/v1/repos")).json() == []
+    assert len(configured) == before
+
+
+
+async def test_viewer_cannot_change_repo_installation_or_pause_state(cloud):
+    api, gh, app = cloud
+    tid = await signup(api)
+    redirect(await api.get(CALLBACK, params={"installation_id": 75, "code": "authorized"}),
+             "github_installed=1&repos=101")
+    repo = (await api.get("/api/v1/repos")).json()[0]
+    async with app.state.db.tenant_session(tid) as s:
+        member = await s.scalar(select(TenantMembership).where(TenantMembership.tenant_id == tid))
+        member.role = "viewer"
+    before = (len(gh.pages), len(gh.issuers), len(gh.exchanges))
+    denied = await api.post(SYNC)
+    assert denied.status_code == 403
+    assert denied.json()["detail"]["code"] == "repo_manage_required"
+    assert (await api.post(f"/api/v1/repos/{repo['id']}/pause", json={"reason": "No"})).status_code == 403
+    assert (await api.post(f"/api/v1/repos/{repo['id']}/resume")).status_code == 403
+    assert (await api.post("/api/v1/setup/github-manifest", json={})).status_code == 403
+    assert (await api.put("/api/v1/settings/github", json={"github_app_id": "42"})).status_code == 403
+    redirect(await api.get(CALLBACK, params={"installation_id": 76, "code": "authorized"}),
+             "github_error=repo_manage_required")
+    assert before == (len(gh.pages), len(gh.issuers), len(gh.exchanges))
+    assert len((await api.get(STATUS)).json()["github_installations"]) == 1
+    assert not (await api.get("/api/v1/repos")).json()[0]["paused"]
+    async with app.state.db.tenant_session(tid) as s:
+        await s.execute(delete(TenantMembership).where(TenantMembership.tenant_id == tid))
+    me = await api.get("/api/v1/auth/me")
+    assert me.status_code == 200 and me.json()["role"] == "member"
+    denied = await api.patch(f"/api/v1/repos/{repo['id']}/activation", json={"enabled": False})
+    assert denied.status_code == 403
+    assert denied.json()["detail"]["code"] == "repo_manage_required"
+
+
+@pytest.mark.parametrize("timing", ["legacy_state", "before_conversion", "after_conversion"])
+async def test_custom_manifest_requires_current_scoped_manager(cloud, monkeypatch, timing):
+    api, _, app = cloud
+    tid = await signup(api)
+    initial = await api.post("/api/v1/setup/github-manifest", json={})
+    assert initial.status_code == 200
+    state = initial.json()["state"]
+
+    async def demote():
+        async with app.state.db.tenant_session(tid) as s:
+            member = await s.scalar(select(TenantMembership).where(TenantMembership.tenant_id == tid))
+            member.role = "viewer"
+
+    if timing == "legacy_state":
+        state = sign_state(
+            app.state.settings.repohive_secret_key.get_secret_value(),
+            {"tenant_id": str(tid), "kind": "github_manifest"},
+        )
+    elif timing == "before_conversion":
+        await demote()
+
+    remote = []
+
+    async def convert(request):
+        remote.append(request.url.path)
+        assert timing == "after_conversion"
+        await demote()  # Current role changed after read preflight, before saving.
+        return httpx.Response(201, json={"id": 777, "slug": "fixture-app"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(convert)) as client:
+        monkeypatch.setattr(app.state, "github_http", client)
+        response = await api.get(
+            "/api/v1/setup/github-manifest/callback", params={"code": "fixture", "state": state}
+        )
+    assert response.status_code == (400 if timing == "legacy_state" else 403)
+    if timing == "legacy_state":
+        assert "Restart GitHub App setup" in response.json()["detail"]
+    else:
+        assert response.json()["detail"]["code"] == "repo_manage_required"
+    assert remote == (["/app-manifests/fixture/conversions"] if timing == "after_conversion" else [])
+    async with app.state.db.tenant_session(tid) as s:
+        settings = await s.get(WorkspaceSettings, tid)
+        assert settings.github_app_id is None and settings.github_private_key_enc is None
+
+
+async def test_production_signup_does_not_activate_demo_repositories(cloud):
+    api, _, app = cloud
+    app.state.settings.repohive_env = "production"
+    app.state.settings.seed_demo_data = True
+    await signup(api)
+    assert (await api.get("/api/v1/repos")).json() == []
+    assert (await api.get(STATUS)).json()["repos_activated"] == 0
+
+
+@pytest.mark.parametrize("status,body", [
+    (422, {"message": "Fixture: ref not confirmed"}),
+    (202, {"ref": "refs/heads/repohive/setup-agents", "object": {"type": "commit", "sha": "a" * 40}}),
+    (204, None),
+    (201, {"ref": "refs/heads/other", "object": {"type": "commit", "sha": "a" * 40}}),
+    (201, {"ref": "refs/heads/repohive/setup-agents", "object": {"type": "commit", "sha": "b" * 40}}),
+])
+async def test_ambiguous_setup_ref_keeps_one_local_slot_without_further_writes(
+    cloud, monkeypatch, status, body
+):
+    api, _, app = cloud
+    await signup(api)
+    redirect(await api.get(CALLBACK, params={"installation_id": 75, "code": "authorized"}),
+             "github_installed=1&repos=101")
+    repo = (await api.get("/api/v1/repos")).json()[0]
+    writes = []
+
+    async def get(*_, **__):
+        return {"commit": {"sha": "a" * 40}}
+
+    async def headers(**_):
+        return {}
+
+    def ambiguous_ref(request):
+        writes.append((request.method, request.url.path))
+        assert request.method == "POST" and request.url.path.endswith("/git/refs")
+        return httpx.Response(status, json=body) if body is not None else httpx.Response(status)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(ambiguous_ref)) as client:
+        access = SimpleNamespace(get=get, headers=headers, client=client, prefix="https://api.github.com/repo")
+        monkeypatch.setattr(app.state, "access", lambda *_: access)
+        response = await api.post(
+            f"/api/v1/repos/{repo['id']}/deploy-bots", json={"dry_run": False, "agents": ["triage"]}
+        )
+    assert response.status_code == 200, response.text
+    value = response.json()
+    assert value["status"] == "configured_locally" and value["pr_url"] is None
+    assert "GitHub setup PR was not confirmed" in value["message"] and "Activated" not in value["message"]
+    assert writes == [("POST", "/repo/git/refs")]
+    repos = (await api.get("/api/v1/repos")).json()
+    assert [r["id"] for r in repos if r["enabled"]] == [repo["id"]]
+    assert (await api.get(STATUS)).json()["repos_activated"] == 1
+
+
+
+@pytest.mark.parametrize("status,body", [
+    (201, {}),
+    (201, {"html_url": "https://github.com/another/repo/pull/17"}),
+    (201, {"html_url": "https://github.com/org/repo-1/pulls"}),
+    (201, {"html_url": "https://github.com/org/repo-1/pull/17", "number": 18}),
+    (202, {"html_url": "https://github.com/org/repo-1/pull/17"}),
+])
+async def test_unconfirmed_setup_pr_has_no_fallback_authority(cloud, monkeypatch, status, body):
+    api, _, app = cloud
+    await signup(api)
+    redirect(await api.get(CALLBACK, params={"installation_id": 75, "code": "authorized"}),
+             "github_installed=1&repos=101")
+    repo = next(row for row in (await api.get("/api/v1/repos")).json() if row["github_id"] == 1)
+    writes = []
+
+    async def get(*_, **__):
+        return {"commit": {"sha": "a" * 40}}
+
+    async def headers(**_):
+        return {}
+
+    def remote(request):
+        path = request.url.path
+        writes.append((request.method, path))
+        if path == "/repo/git/refs":
+            return httpx.Response(201, json={
+                "ref": "refs/heads/repohive/setup-agents", "object": {"type": "commit", "sha": "a" * 40},
+            })
+        if path.startswith("/repo/contents/"):
+            return httpx.Response(201, json={"content": {}})
+        assert path == "/repo/pulls"
+        return httpx.Response(status, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(remote)) as client:
+        access = SimpleNamespace(get=get, headers=headers, client=client, prefix="https://api.github.com/repo")
+        monkeypatch.setattr(app.state, "access", lambda *_: access)
+        response = await api.post(
+            f"/api/v1/repos/{repo['id']}/deploy-bots", json={"dry_run": False, "agents": ["triage"]}
+        )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "configured_locally" and result["pr_url"] is None
+    assert writes.count(("POST", "/repo/pulls")) == 1 and writes[-1] == ("POST", "/repo/pulls")
+    assert (await api.get(STATUS)).json()["repos_activated"] == 1
+
+
 async def test_cookie_fallback_and_effective_sync_credentials(cloud):
     api, gh, app = cloud
     await github_login(api)
@@ -369,7 +645,7 @@ async def test_cookie_fallback_and_effective_sync_credentials(cloud):
     gh.repos.append(dict(id=102, full_name="org/new", private=True, default_branch="trunk"))
     assert (await api.post(SYNC)).json() == {"installations": 1, "synced_repos": 102}
     repos = (await api.get("/api/v1/repos")).json()
-    assert next(repo["enabled"] for repo in repos if repo["github_id"] == 102)
+    assert not next(repo["enabled"] for repo in repos if repo["github_id"] == 102)
     async with app.state.db.tenant_session(tid) as s:
         row = await s.get(GithubInstallation, UUID(install["id"]))
         row.suspended_at = datetime.now(UTC)

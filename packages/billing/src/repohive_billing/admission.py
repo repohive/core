@@ -6,11 +6,12 @@ from uuid import UUID
 
 from pydantic import TypeAdapter
 from repohive_contracts.core import AgentName, RunStatus
-from repohive_db.models import AgentRun, Repository, Tenant
+from repohive_db.models import AgentRun, Repository
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .plans import check_entitlements
+from .plans import check_entitlements, self_hosted
+from .repository_quota import enforce_repository_scheduling, lock_repository_mutation
 from .usage import UsageMeter
 
 
@@ -29,10 +30,8 @@ async def admit_run(
             text("SELECT pg_advisory_xact_lock(:key)"),
             {"key": int.from_bytes(tenant_id.bytes[:8], signed=True)},
         )
-    tenant = (
-        await session.scalars(select(Tenant).where(Tenant.id == tenant_id).with_for_update())
-    ).one()
-    if tenant.suspended:
+    tenant = await lock_repository_mutation(session)
+    if tenant is None or tenant.suspended:
         raise PermissionError("Tenant suspended")
     run = (
         await session.scalars(
@@ -45,6 +44,9 @@ async def admit_run(
         return run
     if run.status != RunStatus.QUEUED:
         raise ValueError("Only queued runs can claim a slot")
+    await enforce_repository_scheduling(
+        session, tenant, is_self_hosted=self_hosted() if is_self_hosted is None else is_self_hosted
+    )
     repo = (
         await session.scalars(
             select(Repository).where(
@@ -54,6 +56,8 @@ async def admit_run(
     ).one()
     if not repo.enabled:
         raise PermissionError("Repository disabled")
+    if repo.paused:
+        raise PermissionError("Repository automation is paused")
     active = (
         select(func.count())
         .select_from(AgentRun)

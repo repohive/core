@@ -2774,6 +2774,21 @@
         "title": "RepositoryDTO",
         "type": "object"
       },
+      "RepositoryDeactivation": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "const": false,
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "RepositoryDeactivation",
+        "type": "object"
+      },
       "ResolvedFeatureDTO": {
         "additionalProperties": false,
         "properties": {
@@ -6782,6 +6797,61 @@
           }
         ],
         "summary": "Register"
+      }
+    },
+    "/api/v1/repos/{repo_id}/activation": {
+      "patch": {
+        "operationId": "deactivate_repository_api_v1_repos__repo_id__activation_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Repo Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepositoryDeactivation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Deactivate Repository"
       }
     },
     "/api/v1/repos/{repo_id}/deploy-bots": {

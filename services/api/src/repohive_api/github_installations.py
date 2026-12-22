@@ -5,6 +5,7 @@ from repohive_contracts.webhooks import HookRepository
 from repohive_db import GithubInstallation, Repository
 from repohive_db.github_app import GitHubAppCredentials
 from repohive_github import app_jwt
+from sqlalchemy import case
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -114,7 +115,7 @@ async def upsert_repositories(
                 full_name=repo.full_name,
                 default_branch=repo.default_branch,
                 is_private=repo.private,
-                enabled=True,
+                enabled=False,
             )
             for repo in repos
         ]
@@ -123,8 +124,16 @@ async def upsert_repositories(
         stmt.on_conflict_do_update(
             index_elements=["tenant_id", "github_id"],
             set_={
-                col: stmt.excluded[col]
-                for col in ("installation_id", "full_name", "default_branch", "is_private")
+                **{
+                    col: stmt.excluded[col]
+                    for col in ("installation_id", "full_name", "default_branch", "is_private")
+                },
+                # A new installation is a different authorization to automate;
+                # a re-sync of the same grant never changes the chosen slot.
+                "enabled": case(
+                    (Repository.installation_id == stmt.excluded.installation_id, Repository.enabled),
+                    else_=False,
+                ),
             },
         )
     )
