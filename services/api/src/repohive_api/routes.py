@@ -8,6 +8,7 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import Field, PositiveInt, SecretStr
 from repohive_billing import PLANS, Entitlements, UsageMeter
+from repohive_billing.stripe_service import BillingPriceError
 from repohive_contracts import (
     AgentName,
     AgentRunDTO,
@@ -417,6 +418,8 @@ async def checkout(request: Request, data: CheckoutInput):
         return await billing_service(request).checkout(
             request.state.tenant_id, data.plan, data.request_id
         )
+    except BillingPriceError as exc:
+        raise HTTPException(503, "Billing price configuration unavailable") from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -447,6 +450,8 @@ async def portal(request: Request):
 async def stripe_webhook(request: Request, stripe_signature: str = Header("")) -> dict[str, str]:
     try:
         await billing_service(request).sync_webhook(await request.body(), stripe_signature)
+    except BillingPriceError as exc:
+        raise HTTPException(503, "Billing price configuration unavailable") from exc
     except (SignatureVerificationError, ValueError) as exc:
         raise HTTPException(400, "Invalid Stripe webhook") from exc
     return {"status": "ok"}

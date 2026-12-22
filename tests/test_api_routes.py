@@ -101,13 +101,57 @@ async def test_plans_and_usage(platform):
     assert usage["limits"]["concurrency"] == 1
 
 
+async def test_checkout_rejects_unavailable_and_client_supplied_prices(platform, monkeypatch):
+    api = platform.client
+    billing = platform.app.state.billing
+    customers, sessions = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(billing.client.v1.customers, "create_async", customers)
+    monkeypatch.setattr(billing.client.v1.checkout.sessions, "create_async", sessions)
+    url = "/api/v1/billing/checkout"
+    monkeypatch.setattr(billing, "prices", {"TEAM": "price_team"})
+    for plan in ("FREE", "PRO", "ENTERPRISE"):
+        assert (await api.post(url, json={"plan": plan})).status_code == 422
+    for field in ("price", "amount", "currency", "offer", "country", "tenant_id"):
+        response = await api.post(url, json={"plan": "TEAM", field: "untrusted"})
+        assert response.status_code == 422
+    for prices in (
+        {"TEAM": ""},
+        {"TEAM": "   "},
+        {"TEAM": " price_team"},
+        {"TEAM": "price_team", "PRO": "price_team"},
+        {"TEAM": "price_team", "PRO": "price_team "},
+    ):
+        monkeypatch.setattr(billing, "prices", prices)
+        response = await api.post(url, json={"plan": "TEAM"})
+        assert response.status_code == 503
+        assert "price_team" not in response.text
+    customers.assert_not_awaited()
+    sessions.assert_not_awaited()
+
+
+async def test_existing_subscription_requires_portal(platform, monkeypatch):
+    state = platform.app.state
+    tenant_id = state.settings.default_tenant_id
+    async with state.db.tenant_session(tenant_id) as session:
+        tenant = await session.get(Tenant, tenant_id)
+        tenant.stripe_customer_id = "cus_current"
+        tenant.stripe_subscription_id = "sub_current"
+    monkeypatch.setattr(state.billing, "prices", {"TEAM": "price_team"})
+    create = AsyncMock()
+    monkeypatch.setattr(state.billing.client.v1.checkout.sessions, "create_async", create)
+    response = await platform.client.post("/api/v1/billing/checkout", json={"plan": "TEAM"})
+    assert response.status_code == 422
+    assert "portal" in response.json()["detail"]
+    create.assert_not_awaited()
+
+
 async def test_billing_routes(platform, monkeypatch):
     api = platform.client
     plans = (await api.get("/api/v1/billing/plans")).json()
     assert "build" in plans["TEAM"]["agents"] and not plans["FREE"]["private_repositories"]
     billing = platform.app.state.billing
     assert (await api.post("/api/v1/billing/checkout", json={"plan": "FREE"})).status_code == 422
-    billing.prices["TEAM"] = "price_team"
+    monkeypatch.setattr(billing, "prices", {"TEAM": "price_team", "PRO": "price_pro"})
     monkeypatch.setattr(
         billing.client.v1.customers,
         "create_async",
@@ -115,14 +159,34 @@ async def test_billing_routes(platform, monkeypatch):
     )
     create = AsyncMock(return_value=SimpleNamespace(url="https://checkout.example", id="session"))
     monkeypatch.setattr(billing.client.v1.checkout.sessions, "create_async", create)
-    response = await api.post("/api/v1/billing/checkout", json={"plan": "TEAM"})
+    request_id = uuid4()
+    response = await api.post(
+        "/api/v1/billing/checkout?country=US&offer=ignored",
+        json={"plan": "TEAM", "request_id": str(request_id)},
+    )
     assert response.json()["session_id"] == "session"
+    create.assert_awaited_once()
+    params = create.await_args.args[0]
+    tenant_id = str(platform.app.state.settings.default_tenant_id)
+    assert params["line_items"] == [{"price": "price_team", "quantity": 1}]
+    assert params["client_reference_id"] == tenant_id
+    assert params["subscription_data"] == {"metadata": {"tenant_id": tenant_id}}
+    assert params["mode"] == "subscription"
+    assert params["success_url"] == billing.dashboard_url + "/billing?checkout=success"
+    assert params["cancel_url"] == billing.dashboard_url + "/billing"
+    assert create.await_args.kwargs["options"] == {
+        "idempotency_key": f"checkout/{tenant_id}/{request_id}"
+    }
     monkeypatch.setattr(
         billing.client.v1.billing_portal.sessions,
         "create_async",
         AsyncMock(return_value=SimpleNamespace(url="https://portal.example")),
     )
     assert (await api.post("/api/v1/billing/portal")).json()["url"] == "https://portal.example"
+    portal = billing.client.v1.billing_portal.sessions.create_async
+    portal.assert_awaited_once_with(
+        {"customer": "cus", "return_url": billing.dashboard_url + "/billing"}
+    )
     body = b'{"id":"evt","object":"event","type":"irrelevant","data":{"object":{}}}'
     assert (await api.post("/api/v1/billing/webhook", content=body)).status_code == 400
     now = str(int(time.time()))
