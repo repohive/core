@@ -43,7 +43,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from stripe import SignatureVerificationError
 
 from .mobile_push import send_tenant_push
-from .runs import dispatch, queue_run
+from .repo_activation import (
+    check_activation,
+    locked_installation,
+    locked_repository,
+    locked_workspace,
+    require_repo_manager,
+)
+from .runs import dispatch, preflight_new_repository_run, queue_run
 from .runtime import Session, lookup, scoped, workspace_access
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(workspace_access)])
@@ -89,14 +96,46 @@ async def repos(s: Session):
 
 
 @router.post("/repos", response_model=RepositoryDTO)
-async def register(data: RepoInput, s: Session):
-    await lookup(s, GithubInstallation, data.installation_id)
-    repo = await s.scalar(scoped(s, Repository).where(Repository.github_id == data.github_id))
+async def register(data: RepoInput, request: Request, s: Session):
+    await require_repo_manager(request, s)
+    tenant = await locked_workspace(s)
+    await require_repo_manager(request, s, final=True)
+    installation = await locked_installation(s, data.installation_id)
+    repo = await s.scalar(
+        scoped(s, Repository).where(Repository.github_id == data.github_id).with_for_update()
+    )
+    self_hosted = request.app.state.settings.self_hosted
+    if not self_hosted and (repo is None or repo.installation_id != installation.id):
+        raise HTTPException(404, "Repository not found in the linked installation")
     if repo is None:
-        repo = Repository(tenant_id=s.info["tenant_id"])
-        s.add(repo)
-    for k, v in data.model_dump().items():
-        setattr(repo, k, v)
+        repo = Repository(tenant_id=tenant.id, enabled=False)
+    metadata = data.model_dump(exclude={"enabled", "paused", "paused_reason"})
+    if self_hosted:
+        for k, v in metadata.items():
+            setattr(repo, k, v)
+    if data.enabled:
+        await check_activation(request, s, tenant, repo, installation)
+    repo.enabled = data.enabled
+    repo.paused, repo.paused_reason = data.paused, data.paused_reason
+    s.add(repo)
+    await s.flush()
+    return repo
+
+
+class RepositoryDeactivation(Contract):
+    enabled: Literal[False]
+
+
+@router.patch("/repos/{repo_id}/activation", response_model=RepositoryDTO)
+async def deactivate_repository(
+    repo_id: UUID, data: RepositoryDeactivation, request: Request, s: Session
+):
+    await require_repo_manager(request, s)
+    await locked_workspace(s)
+    await require_repo_manager(request, s, final=True)
+    repo = await locked_repository(s, repo_id)
+    # This is intentionally not a deletion or a workflow cancel operation.
+    repo.enabled = data.enabled
     await s.flush()
     return repo
 
@@ -171,12 +210,14 @@ async def manual_run(request: Request, data: ManualRun):
         install = await lookup(s, GithubInstallation, repo.installation_id)
         if not repo.enabled or install.suspended_at:
             raise HTTPException(403, "Repository or installation disabled")
+        if repo.paused:
+            raise HTTPException(403, "Repository automation is paused")
+        await preflight_new_repository_run(request, s)
         access = state.access(install, repo)
         metadata = await access.get("", metadata="read")
         if metadata["id"] != repo.github_id:
             raise HTTPException(403, "Repository registration mismatch")
-        repo.is_private, repo.default_branch = metadata["private"], metadata["default_branch"]
-        number, head, branch = data.pull_number or data.number, None, repo.default_branch
+        number, head, branch = data.pull_number or data.number, None, metadata["default_branch"]
         if data.agent in {"rebase", "review"} and not data.pull_number:
             raise HTTPException(422, "A pull number is required")
         if data.pull_number:
@@ -207,6 +248,7 @@ async def manual_run(request: Request, data: ManualRun):
             number = board.issue_number
         if data.agent == "plan" and number is None:
             raise HTTPException(422, "An issue number is required for a plan")
+        repo.is_private, repo.default_branch = metadata["private"], metadata["default_branch"]
         run = await queue_run(
             request,
             s,

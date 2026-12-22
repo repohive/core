@@ -2,6 +2,8 @@ import asyncio
 from uuid import UUID, uuid5
 
 import pytest
+from repohive_db import Repository
+
 from conftest import ACTOR, BASE, HEAD, INSTALL, ISSUE, PULL, REPO
 
 EVENT = {"sender": ACTOR, "installation": {"id": 7}, "repository": REPO}
@@ -104,6 +106,101 @@ async def test_rejects_actor_fork_and_private_free_tier(platform):
         )
     ).status_code == 403
     assert platform.starter.runs == {}
+
+
+
+async def test_pause_preserves_slot_but_prevents_new_manual_and_hook_work(platform, monkeypatch):
+    repo = await platform.register()
+    pause = await platform.client.post(f"/api/v1/repos/{repo['id']}/pause", json={"reason": "Owner paused"})
+    assert pause.status_code == 200 and pause.json()["enabled"] and pause.json()["paused"]
+    assert (await platform.client.get("/api/v1/entitlements")).json()["usage"]["repos_count"] == 1
+    fields = dict(action="opened", issue=ISSUE)
+    def no_access(*_):
+        pytest.fail("Known blocked repository must not construct remote access")
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(platform.app.state, "access", no_access)
+        ignored = await platform.hook("issues", EVENT | fields, delivery="paused-owner")
+        assert ignored.json() == {"status": "ignored"}
+        manual = await platform.client.post("/api/v1/runs", json={"repo_id": repo["id"], "agent": "fix"})
+        assert manual.status_code == 403 and "paused" in manual.json()["detail"]
+    assert not platform.starter.runs
+    assert (await platform.client.post(f"/api/v1/repos/{repo['id']}/resume")).status_code == 200
+    started = await platform.hook("issues", EVENT | fields, delivery="resumed-owner")
+    assert started.json()["status"] == "queued"
+
+
+async def test_over_cap_legacy_workspace_does_not_schedule_new_hook_work(platform, monkeypatch):
+    repo = await platform.register()
+    tenant_id = UUID(repo["tenant_id"])
+    async with platform.app.state.db.tenant_session(tenant_id) as s:
+        for ordinal in (23, 24):
+            s.add(Repository(
+                tenant_id=tenant_id, installation_id=UUID(repo["installation_id"]),
+                github_id=ordinal, full_name=f"legacy/repo-{ordinal}", default_branch="main",
+                is_private=False, enabled=True,
+            ))
+    fields = dict(action="opened", issue=ISSUE)
+    def no_access(*_):
+        pytest.fail("Known over-limit workspace must not construct remote access")
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(platform.app.state, "access", no_access)
+        response = await platform.hook("issues", EVENT | fields, delivery="legacy-over-cap")
+        manual = await platform.client.post("/api/v1/runs", json={"repo_id": repo["id"], "agent": "fix"})
+    assert manual.status_code == 409
+    assert manual.json()["detail"]["code"] == "repo_limit_reached"
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["code"] == "repo_limit_reached" and detail["active_repos"] == 3
+    assert not platform.starter.runs
+    assert (await platform.client.get("/api/v1/runs")).json() == []
+    repos = (await platform.client.get("/api/v1/repos")).json()
+    assert sum(row["enabled"] for row in repos) == 3  # A rejected hook never trims the set.
+    remove = next(row for row in repos if row["github_id"] == 24)
+    assert (await platform.client.patch(
+        f"/api/v1/repos/{remove['id']}/activation", json={"enabled": False}
+    )).status_code == 200
+    new = await platform.hook("issues", EVENT | fields, delivery="restored-cap")
+    assert new.status_code == 200, new.text
+    assert new.json()["status"] == "queued"
+    assert len(platform.starter.runs) == 1
+
+
+@pytest.mark.parametrize("lifecycle", ["suspend", "remove"])
+async def test_committed_installation_change_holds_pending_dispatch_not_existing_replay(
+    platform, monkeypatch, lifecycle
+):
+    from repohive_api.app import dispatch_pending
+
+    await platform.register()
+    fields = dict(action="opened", issue=ISSUE)
+    started = await platform.hook("issues", EVENT | fields, delivery="original-grant")
+    assert started.status_code == 200 and len(platform.starter.runs) == 1
+    original = dict(platform.starter.runs)
+
+    async def pending(_, __):
+        raise ConnectionError("offline fixture dispatch unavailable")
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(platform.starter, "start", pending)
+        held = await platform.hook("issues", EVENT | fields, delivery="pending-old-grant")
+        assert held.status_code == 503
+    if lifecycle == "suspend":
+        update = await platform.hook(
+            "installation", dict(sender=ACTOR, installation=INSTALL, action="suspend")
+        )
+    else:
+        update = await platform.hook(
+            "installation_repositories",
+            dict(sender=ACTOR, installation=INSTALL, action="removed",
+                 repositories_removed=[REPO], repositories_added=[]),
+        )
+    assert update.status_code == 200 and update.json()["status"] == "synced"
+    await dispatch_pending(platform.app)
+    replay = await platform.hook("issues", EVENT | fields, delivery="original-grant")
+    assert replay.status_code == 200 and replay.json() == {"status": "duplicate"}
+    assert platform.starter.runs == original
 
 
 async def test_concurrent_duplicate_and_retry_interrupted_dispatch(platform, monkeypatch):

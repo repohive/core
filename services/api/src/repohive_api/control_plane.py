@@ -16,6 +16,7 @@ from repohive_billing import (
     UsageMeter,
     resolve_all_entitlements,
 )
+from repohive_billing.repository_quota import enabled_repository_count
 from repohive_contracts import (
     AgentName,
     ApprovalItemDTO,
@@ -51,6 +52,7 @@ from repohive_db import (
 from sqlalchemy import desc, func, select
 
 from .mobile_push import send_tenant_push
+from .repo_activation import locked_repository, locked_workspace, require_repo_manager
 from .runtime import Session, lookup, scoped, workspace_access
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(workspace_access)], tags=["control-plane"])
@@ -461,14 +463,7 @@ async def get_entitlements(request: Request, s: Session):
     settings = request.app.state.settings
     limits = PLAN_LIMITS[tenant.plan]
     usage_summary = await UsageMeter(s).monthly_summary(datetime.now(UTC))
-    repos_count = (
-        await s.scalar(
-            select(func.count())
-            .select_from(Repository)
-            .where(Repository.tenant_id == tenant.id)
-        )
-        or 0
-    )
+    repos_count = await enabled_repository_count(s)
     return EntitlementsResponseDTO(
         tenant_id=tenant.id,
         plan=tenant.plan,
@@ -910,7 +905,10 @@ class PauseRepoInput(Contract):
 
 @router.post("/repos/{repo_id}/pause", response_model=RepositoryDTO)
 async def pause_repo(repo_id: UUID, data: PauseRepoInput, request: Request, s: Session):
-    repo = await lookup(s, Repository, repo_id)
+    await require_repo_manager(request, s)
+    await locked_workspace(s)
+    await require_repo_manager(request, s, final=True)
+    repo = await locked_repository(s, repo_id)
     repo.paused = True
     repo.paused_reason = data.reason.strip() or "Paused by operator"
     uid, email = await _actor_info(request, s)
@@ -930,7 +928,10 @@ async def pause_repo(repo_id: UUID, data: PauseRepoInput, request: Request, s: S
 
 @router.post("/repos/{repo_id}/resume", response_model=RepositoryDTO)
 async def resume_repo(repo_id: UUID, request: Request, s: Session):
-    repo = await lookup(s, Repository, repo_id)
+    await require_repo_manager(request, s)
+    await locked_workspace(s)
+    await require_repo_manager(request, s, final=True)
+    repo = await locked_repository(s, repo_id)
     repo.paused = False
     repo.paused_reason = None
     uid, email = await _actor_info(request, s)
