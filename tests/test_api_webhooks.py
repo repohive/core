@@ -108,7 +108,7 @@ async def test_rejects_actor_fork_and_private_free_tier(platform):
 
 
 
-async def test_pause_preserves_slot_but_prevents_new_manual_and_hook_work(platform, monkeypatch):
+async def test_pause_preserves_slot_but_prevents_new_manual_and_hook_work(platform):
     repo = await platform.register()
     pause = await platform.client.post(f"/api/v1/repos/{repo['id']}/pause", json={"reason": "Owner paused"})
     assert pause.status_code == 200 and pause.json()["enabled"] and pause.json()["paused"]
@@ -117,19 +117,23 @@ async def test_pause_preserves_slot_but_prevents_new_manual_and_hook_work(platfo
     def no_access(*_):
         pytest.fail("Known blocked repository must not construct remote access")
 
-    with monkeypatch.context() as guarded:
-        guarded.setattr(platform.app.state, "access", no_access)
+    state = platform.app.state
+    original_access = state.access
+    try:
+        state.access = no_access
         ignored = await platform.hook("issues", EVENT | fields, delivery="paused-owner")
         assert ignored.json() == {"status": "ignored"}
         manual = await platform.client.post("/api/v1/runs", json={"repo_id": repo["id"], "agent": "fix"})
         assert manual.status_code == 403 and "paused" in manual.json()["detail"]
+    finally:
+        state.access = original_access
     assert not platform.starter.runs
     assert (await platform.client.post(f"/api/v1/repos/{repo['id']}/resume")).status_code == 200
     started = await platform.hook("issues", EVENT | fields, delivery="resumed-owner")
     assert started.json()["status"] == "queued"
 
 
-async def test_over_cap_legacy_workspace_does_not_schedule_new_hook_work(platform, monkeypatch):
+async def test_over_cap_legacy_workspace_does_not_schedule_new_hook_work(platform):
     repo = await platform.register()
     tenant_id = UUID(repo["tenant_id"])
     async with platform.app.state.db.tenant_session(tenant_id) as s:
@@ -143,10 +147,14 @@ async def test_over_cap_legacy_workspace_does_not_schedule_new_hook_work(platfor
     def no_access(*_):
         pytest.fail("Known over-limit workspace must not construct remote access")
 
-    with monkeypatch.context() as guarded:
-        guarded.setattr(platform.app.state, "access", no_access)
+    state = platform.app.state
+    original_access = state.access
+    try:
+        state.access = no_access
         response = await platform.hook("issues", EVENT | fields, delivery="legacy-over-cap")
         manual = await platform.client.post("/api/v1/runs", json={"repo_id": repo["id"], "agent": "fix"})
+    finally:
+        state.access = original_access
     assert manual.status_code == 409
     assert manual.json()["detail"]["code"] == "repo_limit_reached"
     assert response.status_code == 409
