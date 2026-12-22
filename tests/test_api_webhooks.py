@@ -2,9 +2,8 @@ import asyncio
 from uuid import UUID, uuid5
 
 import pytest
-from repohive_db import Repository
-
 from conftest import ACTOR, BASE, HEAD, INSTALL, ISSUE, PULL, REPO
+from repohive_db import Repository
 
 EVENT = {"sender": ACTOR, "installation": {"id": 7}, "repository": REPO}
 COMMENT = {"id": 1, "user": ACTOR, "body": "/fix", "author_association": "MEMBER"}
