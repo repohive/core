@@ -13,6 +13,10 @@ from sqlalchemy import select
 from .plans import self_hosted
 
 
+class BillingPriceError(RuntimeError):
+    """The selected price cannot be mapped to a single configured tier."""
+
+
 class StripeBillingService:
     def __init__(
         self,
@@ -32,11 +36,31 @@ class StripeBillingService:
                 raise ValueError("A Stripe API key is required in cloud mode")
             self.client = stripe.StripeClient(api_key)
 
+    def _plan_for_price(self, price_id: str) -> Plan | None:
+        # Reconcile only the selected price. An unrelated, unconfigured tier
+        # must not block a valid checkout or an existing subscription.
+        matches = [
+            plan for plan, value in self.prices.items() if value.strip() == price_id.strip()
+        ]
+        if not matches:
+            return None
+        if (
+            len(matches) != 1
+            or self.prices[matches[0]] != price_id
+            or not price_id
+            or any(c.isspace() for c in price_id)
+        ):
+            raise BillingPriceError("Invalid billing price configuration")
+        return matches[0]
+
     async def checkout(self, tenant_id: UUID, plan: Plan, request_id: UUID) -> BillingCheckout:
         if self.client is None:
             return BillingCheckout(self_hosted=True, url=None)
         if plan == Plan.FREE or plan not in self.prices:
             raise ValueError("No checkout price configured for plan")
+        price_id = self.prices[plan]
+        if self._plan_for_price(price_id) != plan:
+            raise BillingPriceError("Invalid billing price configuration")
         async with self.db.tenant_session(tenant_id) as session:
             tenant = (
                 await session.scalars(
@@ -57,7 +81,7 @@ class StripeBillingService:
                 {
                     "customer": customer_id,
                     "mode": "subscription",
-                    "line_items": [{"price": self.prices[plan], "quantity": 1}],
+                    "line_items": [{"price": price_id, "quantity": 1}],
                     "subscription_data": {"metadata": metadata},
                     "client_reference_id": str(tenant_id),
                     "success_url": self.dashboard_url + "/billing?checkout=success",
@@ -109,7 +133,6 @@ class StripeBillingService:
             if not customer_id or subscription.customer != customer_id:
                 raise PermissionError("Subscription customer mismatch")
             # Reconcile live subscriptions under the tenant lock, including replayed/out-of-order events.
-            plans = {price: plan for plan, price in self.prices.items()}
             subscriptions = self.client.v1.subscriptions.list_async(
                 {"customer": customer_id, "status": "all", "limit": 100}
             )
@@ -119,14 +142,9 @@ class StripeBillingService:
                     sub.metadata, "tenant_id", None
                 ) == str(tenant_id):
                     for item in sub["items"]["data"]:
-                        if item.price.id in plans:
-                            current.append(
-                                (
-                                    list(Plan).index(plans[item.price.id]),
-                                    plans[item.price.id],
-                                    sub.id,
-                                )
-                            )
+                        plan = self._plan_for_price(item.price.id)
+                        if plan is not None:
+                            current.append((list(Plan).index(plan), plan, sub.id))
             _, tenant.plan, tenant.stripe_subscription_id = max(
                 current, default=(0, Plan.FREE, None)
             )
