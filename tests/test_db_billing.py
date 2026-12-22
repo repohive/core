@@ -9,6 +9,7 @@ import pytest
 from cryptography.exceptions import InvalidTag
 from pydantic import SecretStr
 from repohive_billing import StripeBillingService, UsageMeter, check_entitlements
+from repohive_billing.stripe_service import BillingPriceError
 from repohive_contracts import Plan
 from repohive_db import (
     AgentRun,
@@ -240,6 +241,14 @@ async def test_stripe_signed_event_sync_replays_live_state(db, monkeypatch):
     async with db.tenant_session(tenant_id) as session:
         tenant = await session.get(Tenant, tenant_id)
         assert (tenant.plan, tenant.stripe_subscription_id) == (Plan.TEAM, "sub_test")
+    # A duplicate mapping must leave the existing entitlement untouched.
+    billing.prices[Plan.ENTERPRISE] = "price_team"
+    with pytest.raises(BillingPriceError):
+        await billing.sync_webhook(body, header)
+    async with db.tenant_session(tenant_id) as session:
+        tenant = await session.get(Tenant, tenant_id)
+        assert (tenant.plan, tenant.stripe_subscription_id) == (Plan.TEAM, "sub_test")
+    del billing.prices[Plan.ENTERPRISE]
     page.data = []
     await billing.sync_webhook(body, header)
     async with db.tenant_session(tenant_id) as session:
