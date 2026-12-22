@@ -1,0 +1,25 @@
+name: Core release guard synthetic fixture
+on:
+  pull_request:
+    branches: [s0]
+    paths:
+      - '.github/workflows/core-release-guard-fixture.yml'
+      - 'scripts/core-release-guard-fixture/**'
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Verify the pinned no-OCI guard with synthetic responses
+        shell: bash
+        run: env -i PATH="$PATH" HOME="$RUNNER_TEMP" node --test scripts/core-release-guard-fixture/guard.test.mjs

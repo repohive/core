@@ -1,0 +1,115 @@
+name: Core production release guard
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  preflight:
+    name: Preflight only (does not deploy)
+    if: github.repository == 'repohive/core'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify the exact trusted main CI and pre-armed release
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        env:
+          RELEASE_ARM: ${{ vars.REPOHIVE_CORE_RELEASE_ARM }}
+        with:
+          retries: 1
+          script: |
+            // This first cutover is deliberately incapable of making an OCI call.
+            // Do not consume output/artifacts or run code from the triggering CI.
+            const owner = "repohive";
+            const repo = "core";
+            const full = owner + "/" + repo;
+            const target = "production-core";
+            const sha = value => typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+            const digest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+            const account = run => run.head_repository?.full_name === full;
+            const trusted = run => run && run.event === "push" && run.head_branch === "main"
+              && run.status === "completed" && run.conclusion === "success"
+              && account(run) && sha(run.head_sha)
+              && Number.isSafeInteger(run.id) && run.id > 0
+              && Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0;
+            const hold = async reason => {
+              core.notice("CORE RELEASE HELD (no OCI): " + reason);
+              await core.summary.addHeading("Core release held; no deploy")
+                .addRaw(reason).write();
+            };
+
+            const event = context.payload.workflow_run;
+            if (context.eventName !== "workflow_run" || context.payload.repository?.full_name !== full
+                || !trusted(event)) {
+              return hold("Not a successful same-repository main push CI.");
+            }
+
+            const api = { owner, repo };
+            const { data: ci } = await github.rest.actions.getWorkflow({
+              ...api, workflow_id: "ci.yml"
+            });
+            const { data: run } = await github.rest.actions.getWorkflowRun({
+              ...api, run_id: event.id
+            });
+            if (ci.path !== ".github/workflows/ci.yml" || !trusted(run)
+                || run.id !== event.id || run.run_attempt !== event.run_attempt
+                || run.workflow_id !== ci.id || event.workflow_id !== ci.id
+                || run.head_sha !== event.head_sha) {
+              return hold("The canonical hosted CI run or retry attempt did not match the event.");
+            }
+
+            const { data: main } = await github.rest.git.getRef({ ...api, ref: "heads/main" });
+            if (main.object?.type !== "commit" || main.object.sha !== run.head_sha) {
+              return hold("This CI revision is no longer the exact main tip.");
+            }
+            const { data: current } = await github.rest.git.getCommit({
+              ...api, commit_sha: run.head_sha
+            });
+            if (current.sha !== run.head_sha || !sha(current.tree?.sha)) {
+              return hold("GitHub did not return an exact tree for the CI revision.");
+            }
+
+            const raw = process.env.RELEASE_ARM ?? "";
+            if (!raw) return hold("No Core release was pre-armed.");
+            if (Buffer.byteLength(raw, "utf8") > 1024) return hold("Malformed release-arm record.");
+            let arm;
+            try { arm = JSON.parse(raw); } catch { return hold("Malformed release-arm record."); }
+            const keys = ["manifest_sha256", "repository", "schema", "source_commit", "source_tree", "target"];
+            if (!arm || typeof arm !== "object" || Array.isArray(arm)
+                || Object.keys(arm).sort().join(",") !== keys.join(",")
+                || arm.schema !== "repohive.core-release-arm.v1" || arm.repository !== full
+                || arm.target !== target || !sha(arm.source_commit) || !sha(arm.source_tree)
+                || !digest(arm.manifest_sha256)) {
+              return hold("Malformed release-arm record.");
+            }
+            if (arm.source_tree !== current.tree.sha) {
+              return hold("The current CI tree does not match the pre-armed release tree.");
+            }
+            const { data: approved } = await github.rest.git.getCommit({
+              ...api, commit_sha: arm.source_commit
+            });
+            if (approved.sha !== arm.source_commit || approved.tree?.sha !== arm.source_tree) {
+              return hold("The pre-armed source commit and tree do not match.");
+            }
+            const { data: latest } = await github.rest.git.getRef({ ...api, ref: "heads/main" });
+            if (latest.object?.type !== "commit" || latest.object.sha !== run.head_sha) {
+              return hold("Main advanced while the release preflight was running.");
+            }
+
+            // The arm only pins a digest; this preflight does not retrieve an
+            // artifact or prove its provenance. A separately reviewed executor
+            // must independently verify it with the new and rollback image IDs.
+            core.notice("CORE RELEASE PREFLIGHT ELIGIBLE (no OCI, no deployment).");
+            await core.summary.addHeading("Core preflight eligible; no deploy").addTable([
+              [{ data: "Field", header: true }, { data: "Verified value", header: true }],
+              ["Main CI commit", run.head_sha],
+              ["Approved source commit", approved.sha],
+              ["Identical source tree", current.tree.sha],
+              ["Canonical CI run / attempt", String(run.id) + " / " + String(run.run_attempt)],
+            ]).write();
