@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from temporalio.client import Client
 from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.service import RPCError, RPCStatusCode
 
 from .security import SESSION_COOKIE_NAME, hash_session_token, parse_session_tenant
 from .settings import ApiSettings
@@ -24,6 +26,14 @@ from .settings import ApiSettings
 
 class WorkflowStarter(Protocol):
     async def start(self, workflow_id: str, ref: RunRef) -> None: ...
+
+
+class WorkflowNotRunning(Exception):
+    """The workflow does not exist or has already closed, so it cannot be signaled."""
+
+
+class WorkflowUnavailable(Exception):
+    """Temporal could not be reached to deliver the signal or cancellation."""
 
 
 class TemporalStarter:
@@ -43,13 +53,52 @@ class TemporalStarter:
         except WorkflowAlreadyStartedError:
             pass
 
+    async def _deliver(self, workflow_id: str, action: str, *args: str) -> None:
+        handle = self.client.get_workflow_handle(workflow_id)
+        try:
+            async with asyncio.timeout(5):
+                if action == "signal":
+                    await handle.signal("approve_write", args[0], rpc_timeout=timedelta(seconds=5))
+                else:
+                    await handle.cancel(rpc_timeout=timedelta(seconds=5))
+        except RPCError as exc:
+            if exc.status == RPCStatusCode.NOT_FOUND:
+                raise WorkflowNotRunning(workflow_id) from exc
+            raise WorkflowUnavailable(workflow_id) from exc
+        except (TimeoutError, OSError) as exc:
+            raise WorkflowUnavailable(workflow_id) from exc
+
+    async def approve(self, workflow_id: str, login: str) -> None:
+        """Resume a run paused at the write approval gate as ``login``."""
+        await self._deliver(workflow_id, "signal", login)
+
+    async def cancel(self, workflow_id: str) -> None:
+        """Cancel a run, for example one rejected at the write approval gate."""
+        await self._deliver(workflow_id, "cancel")
+
 
 class MemoryStarter:
+    """In-process stand-in used without Temporal. Records approvals and cancellations."""
+
     def __init__(self):
         self.runs: dict[str, RunRef] = {}
+        self.approvals: dict[str, str] = {}
+        self.canceled: set[str] = set()
 
     async def start(self, workflow_id: str, ref: RunRef) -> None:
         self.runs.setdefault(workflow_id, ref)
+
+    def _running(self, workflow_id: str) -> None:
+        if workflow_id not in self.runs or workflow_id in self.canceled:
+            raise WorkflowNotRunning(workflow_id)
+
+    async def approve(self, workflow_id: str, login: str) -> None:
+        self._running(workflow_id)
+        self.approvals[workflow_id] = login
+
+    async def cancel(self, workflow_id: str) -> None:
+        self._running(workflow_id)
+        self.canceled.add(workflow_id)
 
 
 @dataclass

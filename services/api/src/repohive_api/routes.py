@@ -52,7 +52,14 @@ from .repo_activation import (
     require_repo_manager,
 )
 from .runs import dispatch, preflight_new_repository_run, queue_run
-from .runtime import Session, lookup, scoped, workspace_access
+from .runtime import (
+    Session,
+    WorkflowNotRunning,
+    WorkflowUnavailable,
+    lookup,
+    scoped,
+    workspace_access,
+)
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(workspace_access)])
 public = APIRouter(prefix="/api/v1")
@@ -490,7 +497,12 @@ async def approve_run(run_id: UUID, data: ApprovalInput, request: Request, s: Se
     login = identity.json()["login"]
     if not await request.app.state.access(installation, repo).can_push(login):
         raise HTTPException(403, "Maintainer access required")
-    await request.app.state.starter.approve(run.workflow_id, login)
+    try:
+        await request.app.state.starter.approve(run.workflow_id, login)
+    except WorkflowNotRunning as exc:
+        raise HTTPException(409, "No paused workflow is waiting for this run") from exc
+    except WorkflowUnavailable as exc:
+        raise HTTPException(503, "Workflow service unavailable") from exc
     return Response(status_code=204)
 
 

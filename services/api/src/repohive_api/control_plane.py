@@ -34,6 +34,7 @@ from repohive_contracts import (
     WriteActionReceiptDTO,
 )
 from repohive_contracts.core import Contract
+from repohive_contracts.workflow import JournalSeq
 from repohive_db import (
     AgentRun,
     AuditLog,
@@ -53,7 +54,14 @@ from sqlalchemy import desc, func, select
 
 from .mobile_push import send_tenant_push
 from .repo_activation import locked_repository, locked_workspace, require_repo_manager
-from .runtime import Session, lookup, scoped, workspace_access
+from .runtime import (
+    Session,
+    WorkflowNotRunning,
+    WorkflowUnavailable,
+    lookup,
+    scoped,
+    workspace_access,
+)
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(workspace_access)], tags=["control-plane"])
 
@@ -1209,43 +1217,100 @@ async def execute_rollback(
     return WriteActionReceiptDTO.model_validate(receipt)
 
 
+CONSOLE_DECISION = "console_decision"
+CONSOLE_DECISION_NOTE = "console_decision_note"
+CONSOLE_APPROVER = "console_approver"
+_APPROVAL_STEPS = (JournalSeq.BASE_POLICY, JournalSeq.VERIFY, JournalSeq.WRITE)
+
+
+async def _approval_steps(s: Session, run_ids: list[UUID]) -> dict[UUID, dict[int, RunStep]]:
+    steps: dict[UUID, dict[int, RunStep]] = {}
+    if not run_ids:
+        return steps
+    rows = await s.scalars(
+        scoped(s, RunStep).where(
+            RunStep.run_id.in_(run_ids), RunStep.seq.in_([int(q) for q in _APPROVAL_STEPS])
+        )
+    )
+    for step in rows.all():
+        steps.setdefault(step.run_id, {})[step.seq] = step
+    return steps
+
+
+def _gate_waiting(run: AgentRun, steps: dict[int, RunStep]) -> bool:
+    """True when the workflow checkpoints show the run paused at the write approval gate."""
+    policy = steps.get(JournalSeq.BASE_POLICY)
+    verify = steps.get(JournalSeq.VERIFY)
+    return (
+        run.status == RunStatus.VERIFYING
+        and policy is not None
+        and bool((policy.output or {}).get("require_approval"))
+        and verify is not None
+        and (verify.output or {}).get("status") in {"passed", "skipped"}
+        and JournalSeq.WRITE not in steps
+    )
+
+
+def _recorded_decision(
+    rep: dict[str, Any], steps: dict[int, RunStep]
+) -> Literal["approved", "rejected"] | None:
+    recorded = rep.get("decision")
+    policy = steps.get(JournalSeq.BASE_POLICY)
+    if recorded not in {"approved", "rejected"} and policy is not None:
+        recorded = (policy.output or {}).get(CONSOLE_DECISION)
+    return recorded if recorded in {"approved", "rejected"} else None
+
+
+def _approval_item(
+    run: AgentRun,
+    repo_full_name: str,
+    rep: dict[str, Any],
+    decision: Literal["pending", "approved", "rejected"],
+) -> ApprovalItemDTO:
+    verification = rep.get("verification")
+    checks = rep.get("checks")
+    if not checks and isinstance(verification, str):
+        checks = [f"Sandbox verification {verification}"]
+    return ApprovalItemDTO(
+        run_id=run.id,
+        repo_id=run.repo_id,
+        repo_full_name=repo_full_name,
+        agent=run.agent,  # type: ignore[arg-type]
+        trigger=run.trigger,
+        status=run.status,
+        base_sha=run.base_sha,
+        summary=str(rep.get("summary") or f"{run.agent} run awaiting approval"),
+        diff_summary=str(rep.get("diff_summary") or "Verified diff ready for GitHub write gate"),
+        verify_passed=bool(rep.get("verify_passed", verification in {None, "passed", "skipped"})),
+        checks=list(checks or []),
+        created_at=run.started_at or datetime.now(UTC),
+        decision=decision,
+    )
+
+
 @router.get("/approvals", response_model=list[ApprovalItemDTO])
 async def list_approvals(s: Session):
     repos_map = {r.id: r.full_name for r in (await s.scalars(scoped(s, Repository))).all()}
     runs = (
         await s.scalars(
-            scoped(s, AgentRun)
-            .order_by(desc(AgentRun.started_at), desc(AgentRun.id))
-            .limit(100)
+            scoped(s, AgentRun).order_by(desc(AgentRun.started_at), desc(AgentRun.id)).limit(100)
         )
     ).all()
+    steps_by_run = await _approval_steps(s, [run.id for run in runs])
     items: list[ApprovalItemDTO] = []
     for run in runs:
         rep = run.report if isinstance(run.report, dict) else {}
-        if not rep.get("awaiting_approval") and rep.get("decision") not in {
-            "pending",
-            "approved",
-            "rejected",
-        }:
+        steps = steps_by_run.get(run.id, {})
+        recorded = _recorded_decision(rep, steps)
+        demo_pending = bool(rep.get("awaiting_approval")) or rep.get("decision") == "pending"
+        if recorded is None and not demo_pending and not _gate_waiting(run, steps):
             continue
-        decision: Literal["pending", "approved", "rejected"] = rep.get("decision", "pending")
         items.append(
-            ApprovalItemDTO(
-                run_id=run.id,
-                repo_id=run.repo_id,
-                repo_full_name=repos_map.get(run.repo_id, str(run.repo_id)),
-                agent=run.agent,  # type: ignore[arg-type]
-                trigger=run.trigger,
-                status=run.status,
-                base_sha=run.base_sha,
-                summary=str(rep.get("summary") or f"{run.agent} run awaiting approval"),
-                diff_summary=str(
-                    rep.get("diff_summary") or "Verified diff ready for GitHub write gate"
-                ),
-                verify_passed=bool(rep.get("verify_passed", True)),
-                checks=list(rep.get("checks") or []),
-                created_at=run.started_at or datetime.now(UTC),
-                decision=decision,
+            _approval_item(
+                run,
+                repos_map.get(run.repo_id, str(run.repo_id)),
+                rep,
+                recorded or "pending",
             )
         )
     return items
@@ -1254,6 +1319,25 @@ async def list_approvals(s: Session):
 class ApprovalDecisionInput(Contract):
     decision: Literal["approve", "reject"]
     note: str = Field(default="", max_length=240)
+
+
+async def _console_approver(request: Request, s: Session, repo: Repository) -> str:
+    """The signed-in maintainer's GitHub login, which the write gate re-checks before pushing."""
+    uid = getattr(request.state, "user_id", None)
+    user = await s.get(User, uid) if uid else None
+    login = user.github_login if user else None
+    if not login:
+        raise HTTPException(403, "Link a GitHub account with maintainer access to approve this run")
+    installation = await lookup(s, GithubInstallation, repo.installation_id)
+    if not repo.enabled or installation.suspended_at:
+        raise HTTPException(403, "Repository or installation disabled")
+    try:
+        allowed = await request.app.state.access(installation, repo).can_push(login)
+    except Exception as exc:
+        raise HTTPException(503, "Could not verify maintainer access on GitHub") from exc
+    if not allowed:
+        raise HTTPException(403, "Maintainer access required")
+    return login
 
 
 @router.post(
@@ -1271,12 +1355,67 @@ async def decide_approval(
     run = await s.scalar(scoped(s, AgentRun).where(AgentRun.id == run_id).with_for_update())
     if run is None:
         raise HTTPException(404, "AgentRun not found")
-    if run.status == RunStatus.CANCELED:
-        raise HTTPException(409, "Run canceled")
     repo = await lookup(s, Repository, run.repo_id)
     rep = dict(run.report) if isinstance(run.report, dict) else {}
+    steps = (await _approval_steps(s, [run.id])).get(run.id, {})
+    if _recorded_decision(rep, steps) is not None:
+        raise HTTPException(409, "This run was already decided")
+    if run.status == RunStatus.CANCELED:
+        raise HTTPException(409, "Run canceled")
 
-    if data.decision == "approve":
+    gate_waiting = _gate_waiting(run, steps)
+    demo_waiting = bool(rep.get("awaiting_approval")) or rep.get("decision") == "pending"
+    if not gate_waiting and not demo_waiting:
+        raise HTTPException(409, "This run is not waiting for approval")
+
+    approve = data.decision == "approve"
+    starter = request.app.state.starter
+    signaled = False
+    approver: str | None = None
+    if gate_waiting:
+        if approve:
+            approver = await _console_approver(request, s, repo)
+        try:
+            if approve:
+                await starter.approve(run.workflow_id, approver)
+            else:
+                await starter.cancel(run.workflow_id)
+            signaled = True
+        except WorkflowNotRunning:
+            signaled = False
+        except WorkflowUnavailable as exc:
+            raise HTTPException(
+                503, "Workflow service unavailable; the decision was not recorded"
+            ) from exc
+        except AttributeError as exc:
+            raise HTTPException(
+                503, "Workflow service unavailable; the decision was not recorded"
+            ) from exc
+        if not signaled and not demo_waiting:
+            raise HTTPException(409, "No paused workflow is waiting for this run")
+
+    decision: Literal["approved", "rejected"] = "approved" if approve else "rejected"
+    if signaled:
+        # The workflow owns the run from here: on approval it performs the GitHub write
+        # and records the final status, so do not finish the run or invent a receipt.
+        policy = steps[JournalSeq.BASE_POLICY]
+        policy.output = {
+            **(policy.output or {}),
+            CONSOLE_DECISION: decision,
+            CONSOLE_DECISION_NOTE: data.note,
+            **({CONSOLE_APPROVER: approver} if approver else {}),
+        }
+        if not approve:
+            run.status, run.finished_at = RunStatus.CANCELED, datetime.now(UTC)
+            dispatch = await s.scalar(
+                scoped(s, RunStep).where(
+                    RunStep.run_id == run.id, RunStep.seq == JournalSeq.DISPATCH
+                )
+            )
+            if dispatch:
+                dispatch.output = {**(dispatch.output or {}), "canceled": True}
+    elif approve:
+        # Demo or stale console record with no workflow behind it: record locally.
         run.status = RunStatus.DONE
         run.finished_at = datetime.now(UTC)
         rep["decision"] = "approved"
@@ -1296,16 +1435,21 @@ async def decide_approval(
                 status="active",
             )
         )
+        run.report = rep
     else:
         run.status = RunStatus.CANCELED
         run.finished_at = datetime.now(UTC)
         rep["decision"] = "rejected"
         rep["awaiting_approval"] = False
         rep["decision_note"] = data.note
-
-    run.report = rep
+        run.report = rep
 
     uid, email = await _actor_info(request, s)
+    verb = "Approved" if approve else "Rejected"
+    if signaled and approve:
+        verb = "Approved; workflow resumed to push"
+    elif not signaled and approve:
+        verb = "Approved & pushed"
     await record_audit_log(
         s,
         actor_user_id=uid,
@@ -1313,26 +1457,14 @@ async def decide_approval(
         action=f"approval.{data.decision}d",
         resource_type="agent_run",
         resource_id=str(run.id),
-        summary=(
-            f"{'Approved & pushed' if data.decision == 'approve' else 'Rejected'} "
-            f"{run.agent} run on {repo.full_name}"
-        ),
-        metadata={"run_id": str(run.id), "decision": data.decision, "note": data.note},
+        summary=f"{verb} {run.agent} run on {repo.full_name}",
+        metadata={
+            "run_id": str(run.id),
+            "decision": data.decision,
+            "note": data.note,
+            "workflow_signaled": signaled,
+            **({"approver": approver} if approver else {}),
+        },
     )
     await s.flush()
-
-    return ApprovalItemDTO(
-        run_id=run.id,
-        repo_id=run.repo_id,
-        repo_full_name=repo.full_name,
-        agent=run.agent,  # type: ignore[arg-type]
-        trigger=run.trigger,
-        status=run.status,
-        base_sha=run.base_sha,
-        summary=str(rep.get("summary") or f"{run.agent} run"),
-        diff_summary=str(rep.get("diff_summary") or "Verified diff"),
-        verify_passed=bool(rep.get("verify_passed", True)),
-        checks=list(rep.get("checks") or []),
-        created_at=run.started_at or datetime.now(UTC),
-        decision="approved" if data.decision == "approve" else "rejected",
-    )
+    return _approval_item(run, repo.full_name, rep, decision)
