@@ -258,7 +258,7 @@ async def resolve_all_entitlements(
     is_self_hosted: bool = False,
 ) -> dict[str, ResolvedFeatureDTO]:
     """Resolve every feature in FEATURE_CATALOG via 4-layer precedence:
-    1. Self-hosted license override (enterprise unlocks all GA; community unlocks core)
+    1. Self-hosted license override (community unlocks every GA feature; enterprise also unlocks beta)
     2. Per-tenant admin overrides (TenantEntitlementOverride with optional expires_at)
     3. Beta / Early-Access flags (FeatureFlag + TenantBetaEnrollment)
     4. Subscription plan baseline (PLAN_ORDER)
@@ -328,9 +328,12 @@ async def resolve_all_entitlements(
             if license_tier == "enterprise" and stage != "alpha":
                 allowed = True
                 source = "self_hosted_enterprise"
-            elif not allowed and min_plan in {Plan.FREE, Plan.PRO} and stage == "ga":
+            elif stage == "ga":
+                # Community self-hosted MIT installs get every shipped (GA) feature,
+                # including Team-level approval gates, so held runs can be approved.
+                if not allowed or source == "plan":
+                    source = "self_hosted_community"
                 allowed = True
-                source = "self_hosted_community"
 
         # Layer 2: Per-tenant override (highest precedence when active)
         override = overrides.get(key.value)

@@ -124,13 +124,8 @@ async def test_paywall_enforcement_beta_flags_and_dev_plan_switcher(tmp_path):
         )
         assert rb_dup.status_code == 409
 
-        # Still locked on PRO for Team features
-        assert (
-            await client.post(
-                f"/api/v1/approvals/{approvals[0]['run_id']}/decision",
-                json={"decision": "approve"},
-            )
-        ).status_code == 402
+        # Approval decisions are a safety control and are not paywalled, even on PRO
+        assert sw_pro.json()["features"][FeatureKey.OPS_APPROVAL_GATES.value]["allowed"] is False
 
         # Switch to TEAM -> unlocks approvals, kill switch, audit log, and beta opt-in
         sw_team = await client.post("/api/v1/billing/dev-switch-plan", json={"plan": "TEAM"})
@@ -250,3 +245,62 @@ async def test_dev_plan_switch_blocked_in_production(tmp_path):
         )
         resp = await client.post("/api/v1/billing/dev-switch-plan", json={"plan": "ENTERPRISE"})
         assert resp.status_code == 403
+
+
+async def test_cloud_free_can_decide_held_approvals(tmp_path):
+    app = await _make_app(tmp_path)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://test", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        signup = await client.post(
+            "/api/v1/auth/signup",
+            json={"email": "free@repohive.dev", "password": "password1234", "name": "Free"},
+        )
+        assert signup.status_code == 201, signup.text
+        ent = (await client.get("/api/v1/entitlements")).json()
+        assert ent["plan"] == "FREE"
+        approvals = (await client.get("/api/v1/approvals")).json()
+        pending = [a for a in approvals if a["decision"] == "pending"]
+        assert pending
+        decided = await client.post(
+            f"/api/v1/approvals/{pending[0]['run_id']}/decision",
+            json={"decision": "reject", "note": "Not now"},
+        )
+        assert decided.status_code == 200, decided.text
+        assert decided.json()["decision"] == "rejected"
+
+
+async def test_self_hosted_community_unlocks_every_ga_feature(tmp_path, monkeypatch):
+    monkeypatch.delenv("REPOHIVE_LICENSE_TIER", raising=False)
+    app = await _make_app(tmp_path, self_hosted=True)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(base_url="http://test", transport=httpx.ASGITransport(app=app)) as client,
+    ):
+        signup = await client.post(
+            "/api/v1/auth/signup",
+            json={"email": "selfhost@repohive.dev", "password": "password1234", "name": "Self"},
+        )
+        assert signup.status_code == 201, signup.text
+        ent = (await client.get("/api/v1/entitlements")).json()
+        assert ent["self_hosted"] is True
+        for key, feat in ent["features"].items():
+            if feat["stage"] == "ga":
+                assert feat["allowed"] is True, key
+        assert ent["features"][FeatureKey.OPS_APPROVAL_GATES.value]["allowed"] is True
+        assert ent["features"][FeatureKey.AGENT_PLAN_BUILD.value]["allowed"] is True
+        assert ent["features"][FeatureKey.OPS_KILL_SWITCH.value]["allowed"] is True
+        assert ent["features"][FeatureKey.GOV_AUDIT_LOG.value]["allowed"] is True
+        # Beta features stay opt-in unless the self-hosted license tier is enterprise.
+        assert ent["features"][FeatureKey.OPS_SCHEDULED_RUNS.value]["allowed"] is False
+
+        approvals = (await client.get("/api/v1/approvals")).json()
+        pending = [a for a in approvals if a["decision"] == "pending"]
+        assert pending
+        decided = await client.post(
+            f"/api/v1/approvals/{pending[0]['run_id']}/decision",
+            json={"decision": "approve", "note": "Ship it"},
+        )
+        assert decided.status_code == 200, decided.text
+        assert decided.json()["decision"] == "approved"

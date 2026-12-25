@@ -1259,7 +1259,6 @@ class ApprovalDecisionInput(Contract):
 @router.post(
     "/approvals/{run_id}/decision",
     response_model=ApprovalItemDTO,
-    dependencies=[require_feature(FeatureKey.OPS_APPROVAL_GATES)],
 )
 async def decide_approval(
     run_id: UUID,
@@ -1267,6 +1266,8 @@ async def decide_approval(
     request: Request,
     s: Session,
 ):
+    # Deciding a held run is a safety control, not a paid feature: any workspace
+    # whose bot paused for approval must be able to approve or reject it.
     run = await s.scalar(scoped(s, AgentRun).where(AgentRun.id == run_id).with_for_update())
     if run is None:
         raise HTTPException(404, "AgentRun not found")

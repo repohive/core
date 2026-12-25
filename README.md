@@ -187,7 +187,7 @@ Plan limits live in [`packages/billing`](packages/billing/src/repohive_billing/e
 | Team | 9,999 | 10 | 3,000 | All 7, including plan and build | 90 days |
 | Enterprise | 99,999 | 50 | 20,000 | All 7 | 365 days |
 
-Every plan uses the workspace's own LLM key (BYOK). With `SELF_HOSTED=true`, Stripe is disabled and repository, concurrency, sandbox-minute, private-repository, and bot limits are not enforced. Console feature gates still resolve from the workspace plan (Free by default) and `REPOHIVE_LICENSE_TIER`: `community` (default) unlocks generally available Free and Pro features, and `enterprise` unlocks all generally available features. See [Plans and Entitlements](https://docs.repohive.stashdev.com/billing-and-entitlements).
+Every plan uses the workspace's own LLM key (BYOK). With `SELF_HOSTED=true`, Stripe is disabled and repository, concurrency, sandbox-minute, private-repository, and bot limits are not enforced. Console feature gates on Self-Hosted unlock every generally available feature regardless of the workspace plan, including approval gates, so held runs can always be approved or rejected. Beta features stay opt-in unless `REPOHIVE_LICENSE_TIER=enterprise`. See [Plans and Entitlements](https://docs.repohive.stashdev.com/billing-and-entitlements).
 
 ## License
 
