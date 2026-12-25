@@ -24,14 +24,25 @@
 
 **RepoHive** is a self-hosted & SaaS multi-bot engineering maintenance platform. A coordinated hive of 7 specialized autonomous bots (`triage`, `fix`, `review`, `rebase`, `bump_deps`, `plan`, `build`) continuously inspects issues, patches bugs, reviews PRs, rebases stale branches, and upgrades dependencies inside isolated sandboxes—while every GitHub write passes through a deterministic, policy-gated Trusted Write Gate.
 
-## RepoHive Organization Layout
+## Where Core fits
+
+Core is the backend of RepoHive. The [`repohive/platform`](https://github.com/repohive/platform) console talks to it through a same-origin `/api/*` proxy, and GitHub delivers App webhooks to `POST /webhooks/github`. The same Core runs RepoHive Cloud (`SELF_HOSTED=false`) and Self-Hosted (`SELF_HOSTED=true`).
 
 | Repository | Live URL | Purpose |
 | --- | --- | --- |
-| [`repohive/core`](https://github.com/repohive/core) | `https://platform.repohive.stashdev.com/api/*` | Backend API, Temporal workers, and 9 shared Python packages (this repo) |
-| [`repohive/site`](https://github.com/repohive/site) | `https://repohive.stashdev.com` | Public SEO marketing site with interactive Live Hive Codebase hero |
-| [`repohive/platform`](https://github.com/repohive/platform) | `https://platform.repohive.stashdev.com` | Logged-in control plane (`/dashboard/*`, same-origin `/api/*` proxy) |
-| [`repohive/docs`](https://github.com/repohive/docs) | `https://docs.repohive.stashdev.com` | Dedicated searchable documentation site |
+| [`repohive/core`](https://github.com/repohive/core) | `https://platform.repohive.stashdev.com/api/*` | Backend API, Temporal workers, and shared Python packages (this repo) |
+| [`repohive/platform`](https://github.com/repohive/platform) | `https://platform.repohive.stashdev.com` | Logged-in control plane (`/dashboard/*`, `/admin`, same-origin `/api/*` proxy) |
+| [`repohive/site`](https://github.com/repohive/site) | `https://repohive.stashdev.com` | Public marketing site and pricing |
+| [`repohive/docs`](https://github.com/repohive/docs) | `https://docs.repohive.stashdev.com` | Searchable documentation site |
+| [`repohive/mobile`](https://github.com/repohive/mobile) | `https://platform.repohive.stashdev.com` | Expo and React Native shell for the console |
+| [`repohive/libs`](https://github.com/repohive/libs) | Private | Shared `@repohive/tokens`, `@repohive/styles`, and `@repohive/ui-components` packages |
+| [`repohive/.github`](https://github.com/repohive/.github) | `https://github.com/repohive` | Organization profile and brand assets |
+
+## Using RepoHive
+
+**Hosted Cloud:** sign up at [platform.repohive.stashdev.com/signup](https://platform.repohive.stashdev.com/signup), install the GitHub App, add your own LLM key, enable repositories within your plan, and merge the setup pull request. See the [Cloud quickstart](https://docs.repohive.stashdev.com/cloud).
+
+**Trigger bots** by opening an issue, opening or updating a pull request, adding a mapped label, or posting a slash command as a new comment on an issue or pull request. The setup wizard maps `/triage`, `/fix`, `/review`, `/rebase`, `/bump-deps`, `/plan`, and `/build`, and Core also accepts the `/repohive <command>` form of any mapped short command. The whole comment body must be the command. Only users with write, maintain, or admin permission on the repository can trigger bots.
 
 ## Core Architecture
 
@@ -57,9 +68,11 @@ services/
 
 ## Local Development
 
+Prerequisites: Python 3.12 or newer, [uv](https://docs.astral.sh/uv/), and Docker with the Compose plugin for the local stack.
+
 ```bash
 # 1. Install dependencies
-uv sync --all-packages --dev
+uv sync --locked --all-packages --dev
 
 # 2. Run quality checks and test suite
 uv run ruff check .
@@ -73,16 +86,35 @@ docker compose up --build
 
 ## Self-Hosting (Linux / Oracle Cloud arm64)
 
-`docker-compose.prod.yml` runs the full RepoHive stack (`postgres`, `temporal`, `api`, `worker`, `site`, `platform`, `docs`) bound to `127.0.0.1` for reverse-proxying with Caddy automatic HTTPS:
+Prerequisites: a Linux server (amd64 or arm64) with Docker Engine and the Docker Compose plugin, Git, and a domain served over public HTTPS.
+
+`docker-compose.prod.yml` runs `postgres`, `temporal`, `api`, and `worker`, and builds `platform` plus the optional `site` and `docs` from sibling checkouts. Ports bind to `127.0.0.1` for reverse-proxying with Caddy automatic HTTPS. Run it from the `core/` directory so the sibling build contexts resolve.
 
 ```bash
+mkdir -p /opt/repohive && cd /opt/repohive
+git clone https://github.com/repohive/core.git
+git clone https://github.com/repohive/platform.git
+# Optional: git clone https://github.com/repohive/site.git
+# Optional: git clone https://github.com/repohive/docs.git
+
+cd core
 cp .env.example .env
-# Edit .env with production POSTGRES_PASSWORD, GitHub App keys, and LLM keys
+# Edit .env: keep SELF_HOSTED=true, set REPOHIVE_ENV=production and DEV_AUTH=false,
+# set strong POSTGRES_PASSWORD and REPOHIVE_SECRET_KEY, and point DASHBOARD_URL,
+# API_PUBLIC_URL, and CORS_ORIGINS at your console domain.
+
+# If you skipped site or docs, remove those services from docker-compose.prod.yml.
+export DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+docker build -f infra/docker/Dockerfile.sandbox -t repohive/sandbox:latest .
 docker compose -f docker-compose.prod.yml up -d --build
+docker compose -f docker-compose.prod.yml run --rm --no-deps api alembic -c packages/db/alembic.ini upgrade head
+curl -fsS http://127.0.0.1:8000/api/v1/health
 
 # Scale workers independently as repository load grows
 docker compose -f docker-compose.prod.yml up -d --scale worker=3
 ```
+
+The worker starts bot sandboxes from `repohive/sandbox:latest` through the host Docker socket, so build that image before the first run. Then put the console (`127.0.0.1:3101`) behind HTTPS, route `/webhooks/github` to the API (`127.0.0.1:8000`), open the console, and finish the Guided Setup Wizard: register your own GitHub App, add your LLM key, connect repositories, and merge the setup pull request.
 
 See [`docs.repohive.stashdev.com/self-hosting`](https://docs.repohive.stashdev.com/self-hosting) for the full Caddyfile, firewall, and GitHub App setup guide.
 
@@ -98,6 +130,10 @@ See [`docs.repohive.stashdev.com/self-hosting`](https://docs.repohive.stashdev.c
 | `GITHUB_WEBHOOK_SECRET` | Shared secret configured on the hosted App for verifying webhook deliveries. |
 | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` | OAuth credentials for user sign-in. Register `{API_PUBLIC_URL}/api/v1/auth/github/callback` on the sign-in app. |
 | `STRIPE_API_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICES` | Cloud billing API key, signing secret for `/api/v1/billing/webhook`, and JSON mapping of plan names such as `PRO` and `TEAM` to Stripe price IDs. |
+| `REPOHIVE_SECRET_KEY` | Secret used to sign state and encrypt workspace GitHub App credentials and LLM keys saved in the console. |
+| `PROVIDER_WRAPPING_KEYS`, `PROVIDER_KEY_VERSION` | Base64 32-byte AES-256-GCM wrapping keys for the per-tenant provider key vault. Saving a vault key returns 503 when no wrapping key is configured. |
+| `SANDBOX_DRIVER` | Sandbox driver for the worker: `docker` (default), `ecs`, or `e2b`. |
+| `DOCKER_GID` | Host Docker socket group ID added to the worker container (Compose default `988`). |
 
 ### One-click Cloud GitHub App installation
 
@@ -139,3 +175,20 @@ https://platform.repohive.stashdev.com/api/v1/auth/github/start?return_to=https%
 ```
 
 The signed login state carries the destination. A path starting with a single slash opens on the dashboard. An absolute URL must match a configured dashboard or CORS origin. Invalid destinations fall back to `/dashboard`. Login and logout use the same cookie domain and path with `HttpOnly` and `SameSite=Lax`. Shared-domain cookies require HTTPS. Leave `AUTH_COOKIE_DOMAIN` empty for host-only cookies on localhost or a single-host deployment.
+
+## Plans and entitlements
+
+Plan limits live in [`packages/billing`](packages/billing/src/repohive_billing/entitlements.py). Repository slots count enabled repositories across all installations in a workspace; paused repositories still hold a slot.
+
+| Plan | Active repositories | Concurrent runs | Sandbox minutes / month | Bots | Log retention |
+| --- | --- | --- | --- | --- | --- |
+| Free | 2, public only | 1 | 60 | triage, fix, review | 7 days |
+| Pro | 10, public and private | 3 | 600 | + rebase, bump_deps | 30 days |
+| Team | 9,999 | 10 | 3,000 | All 7, including plan and build | 90 days |
+| Enterprise | 99,999 | 50 | 20,000 | All 7 | 365 days |
+
+Every plan uses the workspace's own LLM key (BYOK). With `SELF_HOSTED=true`, Stripe is disabled and repository, concurrency, sandbox-minute, private-repository, and bot limits are not enforced. Console feature gates still resolve from the workspace plan (Free by default) and `REPOHIVE_LICENSE_TIER`: `community` (default) unlocks generally available Free and Pro features, and `enterprise` unlocks all generally available features. See [Plans and Entitlements](https://docs.repohive.stashdev.com/billing-and-entitlements).
+
+## License
+
+[MIT](LICENSE) © 2026 RepoHive
