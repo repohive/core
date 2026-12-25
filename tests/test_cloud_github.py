@@ -231,6 +231,10 @@ async def test_login_return_destinations(cloud):
     app.state.settings.cors_origins = [admin]
     for path, expected in [
         ("/dashboard/settings?tab=github#app", dashboard + "/dashboard/settings?tab=github#app"),
+        ("/dashboard/runs?tag=a%2Fb&tag=c%26d", dashboard + "/dashboard/runs?tag=a%2Fb&tag=c%26d"),
+        (admin + "/admin/audit?page=2", admin + "/admin/audit?page=2"),
+        (admin + "/login?r=/admin", admin + "/admin"),
+        (dashboard + "/signup", dashboard + "/dashboard"),
         (dashboard + "/welcome", dashboard + "/welcome"),
         (admin + "/tenants?q=demo", admin + "/tenants?q=demo"),
         ("https://ADMIN.example:443/a", admin + "/a"),
@@ -238,6 +242,12 @@ async def test_login_return_destinations(cloud):
         assert (await github_login(api, return_to=path)).headers["location"] == expected
 
     for invalid in [
+        "/login?r=/dashboard",
+        "/signup/?plan=pro",
+        "/%6cogin",
+        "/dashboard/../login",
+        "/dashboard/%2e%2e/signup",
+        "/api/v1/auth/github/start",
         "//elsewhere.example",
         "///elsewhere.example",
         r"/\elsewhere.example",

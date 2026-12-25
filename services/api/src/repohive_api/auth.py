@@ -472,21 +472,39 @@ async def me(request: Request):
     )
 
 
+def _oauth_path_is_safe(path: str) -> bool:
+    """Reject auth-entry, API and traversal paths after one percent-decoding pass."""
+    decoded = unquote(path)
+    return not (
+        "//" in decoded
+        or any(c in "\\%?#" or ord(c) < 32 or ord(c) == 127 for c in decoded)
+        or any(part in {".", ".."} for part in decoded.split("/"))
+        or re.match(r"^/(login|signup|api|_next)(/|$)", decoded, re.IGNORECASE)
+    )
+
+
 def _oauth_destination(value: str | None, settings: ApiSettings) -> str:
     dashboard = settings.dashboard_url.rstrip("/")
     default = f"{dashboard}/dashboard"
     if not isinstance(value, str) or not value or any(ord(c) <= 32 or ord(c) == 127 for c in value):
         return default
-    decoded = unquote(value)
-    if "\\" in decoded or decoded.startswith("//"):
+    # Protocol-relative and backslash forms are never destinations. Check the raw
+    # value too, so an encoded separator cannot hide behind decoding differences.
+    if value.startswith("//") or "\\" in value or "\\" in unquote(value):
         return default
-    if value.startswith("/"):
-        return dashboard + value
     try:
         target = urlsplit(value)
     except ValueError:
         return default
-    if target.scheme not in {"http", "https"} or not target.netloc or target.username is not None:
+    if value.startswith("/"):
+        # Keep the original spelling and query for navigation.
+        return dashboard + value if _oauth_path_is_safe(target.path) else default
+    if (
+        target.scheme not in {"http", "https"}
+        or not target.netloc
+        or target.username is not None
+        or target.password is not None
+    ):
         return default
     default_port = ":443" if target.scheme == "https" else ":80"
     authority = target.netloc.lower().removesuffix(default_port)
@@ -495,6 +513,9 @@ def _oauth_destination(value: str | None, settings: ApiSettings) -> str:
         if target.scheme == origin.scheme and authority == origin.netloc.lower().removesuffix(
             default_port
         ):
+            if not _oauth_path_is_safe(target.path):
+                landing = "/admin" if (origin.hostname or "").startswith("admin.") else "/dashboard"
+                return urlunsplit((origin.scheme, origin.netloc, landing, "", ""))
             return urlunsplit(
                 (origin.scheme, origin.netloc, target.path, target.query, target.fragment)
             )
