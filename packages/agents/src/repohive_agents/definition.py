@@ -41,6 +41,11 @@ class AgentDefinition[T: AgentReportBase]:
         )
 
 
+def writes_code(spec: AgentDefinition) -> bool:
+    """Code-writing agents edit the checkout, so their result must pass repository verification."""
+    return "write_file" in spec.tools
+
+
 def patch_pr(
     report: AgentReportBase, changed: bool, merge_enabled: bool
 ) -> tuple[WriteAction, ...]:

@@ -8,7 +8,7 @@ import pytest
 from conftest import BASE, HEAD
 from litellm import ModelResponse
 from pydantic import SecretStr
-from repohive_contracts import Plan, ReviewReport, TriageReport
+from repohive_contracts import FixReport, Plan, ReviewReport, TriageReport
 from repohive_db import Repository, Tenant
 from repohive_llm import LLMRouter, ProviderKeyVault
 from repohive_sandbox.process import Result
@@ -48,6 +48,8 @@ class Runner:
         if command == "make test":
             assert timeout == 900
             return Result(self.verify_code, b"checked", b"")
+        if command.startswith("git merge-base --is-ancestor"):
+            return Result(0, b"", b"")
         if command == "git write-tree":
             return Result(0, ("c" * 40).encode(), b"")
         if command == "git ls-files":
@@ -94,7 +96,15 @@ async def setup_run(platform, *, approval=False, byok=False, agent="triage"):
     queued = await platform.client.post("/api/v1/runs", json=body)
     assert queued.status_code == 201, queued.text
     ref = platform.starter.runs[queued.json()["workflow_id"]]
-    if agent == "triage":
+    if agent == "fix":
+        report = FixReport(
+            summary="Fixed addition",
+            confidence=1,
+            patch="",
+            files_changed=["src/main.py"],
+            verification="skipped",
+        )
+    elif agent == "triage":
         report = TriageReport(
             summary="Inspect @maintainer",
             confidence=1,
@@ -131,7 +141,9 @@ async def test_activities_and_byok_journal(platform):
     await acts.run_agent_loop(ref)
     assert all(c.kwargs["api_key"] == "tenant-only-key" for c in complete.await_args_list)
     assert "Trusted base instructions" in complete.await_args.kwargs["messages"][0]["content"]
-    assert await acts.run_verify_commands(ref) == "passed"
+    # Triage is read-only, so repository verification is skipped rather than executed.
+    assert await acts.run_verify_commands(ref) == "skipped"
+    assert "make test" not in runner.commands
     await acts.cleanup_sandbox(ref)
     await acts.cleanup_sandbox(ref)
     assert runner.stop_count == 1 and not acts.leases
@@ -156,9 +168,10 @@ async def test_activities_and_byok_journal(platform):
     steps = (await platform.client.get(path + "/steps")).json()
     kinds = [s["kind"] for s in steps]
     assert kinds.count("llm_call") == 2 and "tool_call" in kinds
-    assert next(s["output"] for s in steps if s["kind"] == "verify")["commands"] == [
-        {"command": "make test", "output": "checked", "exit_code": 0}
-    ]
+    assert next(s["output"] for s in steps if s["kind"] == "verify") == {
+        "status": "skipped",
+        "commands": [],
+    }
     assert not any(
         secret in json.dumps(steps) for secret in ["read-only-fixture", "tenant-only-key"]
     )
@@ -198,7 +211,10 @@ async def test_gate_rechecks_registration(platform):
 
 @pytest.mark.parametrize("failure", [None, "verify", "cancel", "llm"])
 async def test_workflow_offline(platform, monkeypatch, failure):
-    ref, acts, runner, complete = await setup_run(platform, approval=True)
+    # Verification failures only apply to code-writing agents such as fix.
+    ref, acts, runner, complete = await setup_run(
+        platform, approval=True, agent="fix" if failure == "verify" else "triage"
+    )
     instance = AgentRunWorkflow()
     calls = []
     if failure == "verify":
@@ -295,4 +311,54 @@ async def test_base_policy_requires_approval_for_manual_run(platform):
             await activities.execute_write_gate(ref)
     finally:
         await activities.cleanup_sandbox(ref)
+    assert not platform.github.writes
+
+
+@pytest.mark.parametrize("agent", ["triage", "review"])
+async def test_read_only_agents_post_despite_failing_repository_checks(
+    platform, monkeypatch, agent
+):
+    ref, acts, runner, _ = await setup_run(platform, agent=agent)
+    runner.verify_code = 5
+    instance = AgentRunWorkflow()
+
+    async def execute(name, *, args, **opts):
+        converter = DataConverter.default
+        method = getattr(acts, name)
+        from temporalio import activity
+
+        definition = activity._Definition.must_from_callable(method)
+        arguments = await converter.decode(await converter.encode(args), definition.arg_types)
+        result = await method(*arguments)
+        return (
+            await converter.decode(
+                await converter.encode([result]),
+                [opts["result_type"]] if opts["result_type"] else None,
+            )
+        )[0]
+
+    monkeypatch.setattr(workflow, "execute_activity", execute)
+    async with asyncio.timeout(5):
+        assert await instance.run(ref) == "DONE"
+    assert "make test" not in runner.commands
+    assert platform.github.writes
+    run = (await platform.client.get(f"/api/v1/runs/{ref.run_id}")).json()
+    assert run["status"] == "DONE"
+    steps = (await platform.client.get(f"/api/v1/runs/{ref.run_id}/steps")).json()
+    assert next(s["output"] for s in steps if s["kind"] == "verify")["status"] == "skipped"
+
+
+async def test_code_writing_fix_still_requires_passing_verification(platform):
+    ref, acts, runner, _ = await setup_run(platform, agent="fix")
+    runner.verify_code = 5
+    await acts.fetch_base_policy(ref)
+    await acts.provision_sandbox_and_clone(ref)
+    try:
+        await acts.run_agent_loop(ref)
+        assert await acts.run_verify_commands(ref) == "failed"
+        assert "make test" in runner.commands
+        with pytest.raises(PermissionError):
+            await acts.execute_write_gate(ref)
+    finally:
+        await acts.cleanup_sandbox(ref)
     assert not platform.github.writes

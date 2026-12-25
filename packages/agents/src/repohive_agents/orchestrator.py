@@ -23,7 +23,7 @@ from repohive_policy.loader import BaseConfiguration, commit_sha
 from repohive_sandbox.runner import SandboxRunner
 
 from . import build, bump_deps, fix, plan, rebase, review, triage
-from .definition import WriteAction
+from .definition import WriteAction, writes_code
 
 AGENTS = {
     spec.name: spec
@@ -184,7 +184,12 @@ class AgentLoopOrchestrator:
                     byok=byok,
                     usage=usage,
                 )
-                verified, logs = await verify_proposal(self.runner, config, proposal.snapshot)
+                if writes_code(AGENTS[agent]):
+                    verified, logs = await verify_proposal(self.runner, config, proposal.snapshot)
+                else:
+                    # Read-only agents (triage, review, plan) report on the tree as-is; pre-existing
+                    # failing checks must not block their comment, labels, review or plan.
+                    verified, logs = "skipped", []
                 updates = (
                     {"verification": verified} if hasattr(proposal.report, "verification") else {}
                 )

@@ -272,7 +272,9 @@ async def test_agent_plans_against_real_git_tree(name, fields, actions, agent_ch
         task=ApprovedTask("t1", ("app.py",)) if name == "build" else None,
         request="Handle this request",
     )
-    assert result.verification == "passed"
+    from repohive_agents.definition import writes_code
+
+    assert result.verification == ("passed" if writes_code(AGENTS[name]) else "skipped")
     assert [a.kind for a in result.write_plan] == actions
     if name == "review":
         assert "upstream change" not in result.patch

@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from pydantic import TypeAdapter
 from repohive_agents import AGENTS, AgentLoopOrchestrator, ApprovedTask
+from repohive_agents.definition import writes_code
 from repohive_agents.orchestrator import verify_proposal
 from repohive_billing import UsageMeter, admit_run
 from repohive_contracts import AgentName, RepoEnvironment, RepoPolicy, RunStatus
@@ -263,7 +264,15 @@ class AgentActivities:
             run = await run_row(s, ref, for_update=True)
             run.status = RunStatus.VERIFYING
             proposal = (await get_step(s, ref, JournalSeq.PROPOSAL)).output
-        status, results = await verify_proposal(lease.runner, lease.config, proposal["snapshot"])
+            agent = run.agent
+        if writes_code(AGENTS[agent]):
+            status, results = await verify_proposal(
+                lease.runner, lease.config, proposal["snapshot"]
+            )
+        else:
+            # Read-only agents never change the tree, so repository checks describe the
+            # existing code rather than the proposal. Skip them and let the write gate post.
+            status, results = "skipped", []
         async with self.db.tenant_session(ref.tenant_id) as s:
             run = await run_row(s, ref)
             report = proposal["report"].copy()
