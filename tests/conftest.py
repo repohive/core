@@ -46,6 +46,8 @@ class GitHubFixture:
         self.requests = []
         self.writes = []
         self.grant_revoked = False
+        self.branch_sha = None
+        self.fail_open_pr = False
         self.policy = {
             "agents": {
                 a: {"enabled": True, "allow": ["**"]}
@@ -89,13 +91,30 @@ class GitHubFixture:
         if req.method != "GET":
             payload = json.loads(req.content)
             self.writes.append((path, payload))
+            if req.method == "POST" and path in {"/git/trees", "/git/commits"}:
+                return httpx.Response(201, json={"sha": "c" * 40})
             if req.method == "POST" and path == "/git/refs":
+                self.branch_sha = payload["sha"]
                 return httpx.Response(
-                    201, json={"ref": payload["ref"], "object": {"type": "commit", "sha": payload["sha"]}}
+                    201,
+                    json={
+                        "ref": payload["ref"],
+                        "object": {"type": "commit", "sha": payload["sha"]},
+                    },
                 )
             if req.method == "POST" and path == "/pulls":
-                return httpx.Response(201, json={"number": 17, "html_url": "https://github.com/acme/project/pull/17"})
+                if self.fail_open_pr:
+                    return httpx.Response(500, json={"message": "boom"})
+                return httpx.Response(
+                    201, json={"number": 17, "html_url": "https://github.com/acme/project/pull/17"}
+                )
+            if req.method == "PUT" and path == "/pulls/3/merge":
+                return httpx.Response(200, json={"sha": "d" * 40, "merged": True})
             result = {"id": 1}
+        elif path == "/git/ref/heads/main":
+            result = {"object": {"sha": BASE}}
+        elif path.startswith("/git/ref/heads/repohive/"):
+            result = {"object": {"sha": self.branch_sha}}
         elif path == "":
             result = REPO
         elif path == "/branches/main":

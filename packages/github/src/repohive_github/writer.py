@@ -233,7 +233,7 @@ class GitHubWriteGate:
                 raise
             return existing[0]
 
-    async def update_rebased_pr(self, number: int, expected_head: str) -> None:
+    async def update_rebased_pr(self, number: int, expected_head: str) -> str:
         if self.agent != "rebase" or self._commit is None:
             raise PermissionError("A validated rebase commit is required")
         expected_head = commit_sha(expected_head)
@@ -268,6 +268,7 @@ class GitHubWriteGate:
             expected_head,
         )
         log.info("github.write.success", sha=self._commit)
+        return head["ref"]
 
     async def update_pr(self, number: int, title: str, body: str) -> dict:
         return await self._write(

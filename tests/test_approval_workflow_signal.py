@@ -193,6 +193,8 @@ async def test_approval_requires_linked_maintainer(tmp_path):
             f"/api/v1/approvals/{run_id}/decision", json={"decision": "approve"}
         )
         assert resp.status_code == 403
+        assert "no linked GitHub login" in resp.json()["detail"]
+        assert "Sign in with the GitHub account" in resp.json()["detail"]
 
         async with app.state.db.raw_session() as s:
             user = await s.scalar(select(User).where(User.email == "approver@repohive.dev"))
@@ -201,6 +203,7 @@ async def test_approval_requires_linked_maintainer(tmp_path):
             f"/api/v1/approvals/{run_id}/decision", json={"decision": "approve"}
         )
         assert resp.status_code == 403
+        assert "@outsider does not have write access" in resp.json()["detail"]
         assert starter.approvals == {}
         status, _, _, _, policy = await _run_state(app, run_id)
         assert status == RunStatus.VERIFYING

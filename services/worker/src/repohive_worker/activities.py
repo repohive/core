@@ -21,6 +21,7 @@ from repohive_db import (
     PlanItem,
     Repository,
     RunStep,
+    WriteActionReceipt,
     tenant_has_byok,
 )
 from repohive_github import GitHubBaseReader, GitHubWriteGate, RepoAccess
@@ -341,6 +342,8 @@ class AgentActivities:
         )
         number = context.get("number")
         outcomes = []
+        pushed_commit: str | None = None
+        receipts: list[dict] = []
         # The unique journal slot is committed before the first external side effect.
         # Concurrent deliveries cannot both claim it, even on SQLite.
         async with self.db.tenant_session(ref.tenant_id) as s:
@@ -372,20 +375,51 @@ class AgentActivities:
             elif kind == "add_labels" and number:
                 await gate.labels(number, add=action.values["labels"])
             elif kind == "commit_files":
-                await gate.commit_files(proposal["changes"], file_modes=proposal["file_modes"])
+                pushed_commit = await gate.commit_files(
+                    proposal["changes"], file_modes=proposal["file_modes"]
+                )
             elif kind == "open_pr":
-                await gate.open_pr(
+                opened = await gate.open_pr(
                     context["base_branch"], action.values["title"], gate.report.summary
                 )
+                receipts.append(
+                    dict(
+                        action_type="pr_opened",
+                        pr_number=(opened or {}).get("number"),
+                        branch_name=gate.branch,
+                        head_sha=pushed_commit or gate._commit,
+                    )
+                )
             elif kind == "update_rebased_pr":
-                await gate.update_rebased_pr(number, context["head_sha"])
+                target_ref = await gate.update_rebased_pr(number, context["head_sha"])
+                receipts.append(
+                    dict(
+                        action_type="commit_pushed",
+                        pr_number=number,
+                        branch_name=target_ref if isinstance(target_ref, str) else None,
+                        head_sha=pushed_commit or gate._commit,
+                    )
+                )
             elif kind == "review":
                 await gate.review(number, context["head_sha"])
             elif kind == "evaluate_merge":
                 try:
-                    await gate.merge(number, expected_head=context["head_sha"])
+                    merged = await gate.merge(number, expected_head=context["head_sha"])
                 except PermissionError as exc:
                     outcome["blocked"] = str(exc)
+                else:
+                    if not isinstance(merged, dict) or merged.get("merged", True):
+                        receipts.append(
+                            dict(
+                                action_type="pr_merged",
+                                pr_number=number,
+                                branch_name=None,
+                                head_sha=context.get("head_sha"),
+                                merge_commit_sha=(merged or {}).get("sha")
+                                if isinstance(merged, dict)
+                                else None,
+                            )
+                        )
             elif kind == "save_plan":
                 await self._save_plan(ref, run, number, action.values["tasks"])
             elif kind == "handoff":
@@ -393,10 +427,48 @@ class AgentActivities:
             elif number is None and kind in {"comment", "add_labels"}:
                 outcome["skipped"] = "No issue target"
             outcomes.append(outcome)
+        # A pushed branch whose PR was never opened is still a repository write.
+        if pushed_commit and not receipts:
+            receipts.append(
+                dict(
+                    action_type="commit_pushed",
+                    pr_number=None,
+                    branch_name=gate.branch,
+                    head_sha=pushed_commit,
+                )
+            )
         async with self.db.tenant_session(ref.tenant_id) as s:
+            await self._record_receipts(s, ref, run, receipts)
             await save_step(
                 s, ref, JournalSeq.WRITE, "github_write", {"state": "complete", "actions": outcomes}
             )
+
+    async def _record_receipts(self, s, ref, run, receipts: list[dict]) -> None:
+        """Persist rollback receipts for successful GitHub writes (idempotent per run/action)."""
+        if not receipts:
+            return
+        repo = (await s.scalars(scoped(s, Repository).where(Repository.id == run.repo_id))).one()
+        for receipt in receipts:
+            existing = await s.scalar(
+                scoped(s, WriteActionReceipt).where(
+                    WriteActionReceipt.run_id == ref.run_id,
+                    WriteActionReceipt.action_type == receipt["action_type"],
+                )
+            )
+            if existing is not None:
+                continue
+            s.add(
+                WriteActionReceipt(
+                    tenant_id=ref.tenant_id,
+                    run_id=ref.run_id,
+                    repo_id=repo.id,
+                    repo_full_name=repo.full_name,
+                    base_sha=run.base_sha,
+                    status="active",
+                    **receipt,
+                )
+            )
+        await s.flush()
 
     async def _save_plan(self, ref, run, number, tasks):
         async with self.db.tenant_session(ref.tenant_id) as s:

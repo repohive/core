@@ -1326,8 +1326,18 @@ async def _console_approver(request: Request, s: Session, repo: Repository) -> s
     uid = getattr(request.state, "user_id", None)
     user = await s.get(User, uid) if uid else None
     login = user.github_login if user else None
+    if not uid:
+        raise HTTPException(
+            403,
+            "Approving requires a signed-in user session; API tokens cannot approve held runs",
+        )
     if not login:
-        raise HTTPException(403, "Link a GitHub account with maintainer access to approve this run")
+        raise HTTPException(
+            403,
+            "Your account has no linked GitHub login. Sign in with the GitHub account that has "
+            "write access to this repository, using the same email address, then approve again. "
+            "You can still reject this run.",
+        )
     installation = await lookup(s, GithubInstallation, repo.installation_id)
     if not repo.enabled or installation.suspended_at:
         raise HTTPException(403, "Repository or installation disabled")
@@ -1336,7 +1346,11 @@ async def _console_approver(request: Request, s: Session, repo: Repository) -> s
     except Exception as exc:
         raise HTTPException(503, "Could not verify maintainer access on GitHub") from exc
     if not allowed:
-        raise HTTPException(403, "Maintainer access required")
+        raise HTTPException(
+            403,
+            f"GitHub user @{login} does not have write access to {repo.full_name}; "
+            "only collaborators with write, maintain, or admin permission can approve this run",
+        )
     return login
 
 
