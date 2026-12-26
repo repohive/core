@@ -11,6 +11,46 @@ from repohive_billing import FeatureKey
 from repohive_db import TenantEntitlementOverride
 
 
+def _stub_github_rollback(app, receipt):
+    """Serve the seeded receipt's PR and branch from an in-memory GitHub."""
+    branch = receipt["branch_name"]
+    number = receipt["pr_number"]
+    state = {"pr": "open", "branch": True}
+
+    class _Access:
+        prefix = "/repos/stub"
+
+        async def headers(self, **permissions):
+            return {}
+
+        class client:  # noqa: N801
+            @staticmethod
+            async def request(method, url, json=None, headers=None):
+                if method == "GET" and url.endswith(f"/pulls/{number}"):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "number": number,
+                            "state": state["pr"],
+                            "merged": False,
+                            "html_url": f"https://github.com/stub/pull/{number}",
+                            "base": {"ref": "main"},
+                            "head": {"ref": branch},
+                        },
+                    )
+                if method == "PATCH" and url.endswith(f"/pulls/{number}"):
+                    state["pr"] = json["state"]
+                    return httpx.Response(200, json={"state": state["pr"]})
+                if method == "DELETE" and "/git/refs/heads/" in url:
+                    if not state["branch"]:
+                        return httpx.Response(422, json={"message": "Reference does not exist"})
+                    state["branch"] = False
+                    return httpx.Response(204)
+                return httpx.Response(404, json={"message": "Not Found"})
+
+    app.state.access = lambda installation, repo: _Access()
+
+
 async def _make_app(tmp_path, *, env: str = "development", self_hosted: bool = False):
     starter = MemoryStarter()
     return create_app(
@@ -110,8 +150,10 @@ async def test_paywall_enforcement_beta_flags_and_dev_plan_switcher(tmp_path):
         assert replay.json()["status"] == "replayed"
 
         # 1-Click Rollback succeeds on PRO, double-rollback returns 409
+        opened = next(r for r in receipts if r["action_type"] == "pr_opened")
+        _stub_github_rollback(app, opened)
         rb_ok = await client.post(
-            f"/api/v1/rollbacks/{receipts[0]['id']}/execute",
+            f"/api/v1/rollbacks/{opened['id']}/execute",
             json={"reason": "Regression found in smoke test"},
         )
         assert rb_ok.status_code == 200
@@ -119,7 +161,7 @@ async def test_paywall_enforcement_beta_flags_and_dev_plan_switcher(tmp_path):
         assert rb_ok.json()["rollback_pr_url"].startswith("https://github.com/")
 
         rb_dup = await client.post(
-            f"/api/v1/rollbacks/{receipts[0]['id']}/execute",
+            f"/api/v1/rollbacks/{opened['id']}/execute",
             json={"reason": "Retry"},
         )
         assert rb_dup.status_code == 409

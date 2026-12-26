@@ -48,6 +48,11 @@ class GitHubFixture:
         self.grant_revoked = False
         self.branch_sha = None
         self.fail_open_pr = False
+        # Rollback simulation: PR number -> state, and live branches.
+        self.pulls: dict[int, dict] = {}
+        self.branches: set[str] = set()
+        self.deleted_branches: list[str] = []
+        self.fail_rollback = False
         self.policy = {
             "agents": {
                 a: {"enabled": True, "allow": ["**"]}
@@ -89,6 +94,13 @@ class GitHubFixture:
             ".agents/skills/triage.md": "Trusted base instructions",
         }
         if req.method != "GET":
+            if req.method == "DELETE" and path.startswith("/git/refs/heads/"):
+                branch = path.removeprefix("/git/refs/heads/")
+                if branch not in self.branches:
+                    return httpx.Response(422, json={"message": "Reference does not exist"})
+                self.branches.discard(branch)
+                self.deleted_branches.append(branch)
+                return httpx.Response(204)
             payload = json.loads(req.content)
             self.writes.append((path, payload))
             if req.method == "POST" and path in {"/git/trees", "/git/commits"}:
@@ -105,9 +117,26 @@ class GitHubFixture:
             if req.method == "POST" and path == "/pulls":
                 if self.fail_open_pr:
                     return httpx.Response(500, json={"message": "boom"})
+                self.pulls[17] = {
+                    "number": 17,
+                    "state": "open",
+                    "merged": False,
+                    "html_url": "https://github.com/acme/project/pull/17",
+                    "base": {"ref": "main"},
+                    "head": {"ref": payload["head"], "repo": {"full_name": "acme/project"}},
+                }
+                self.branches.add(payload["head"])
                 return httpx.Response(
                     201, json={"number": 17, "html_url": "https://github.com/acme/project/pull/17"}
                 )
+            if path.startswith("/pulls/") and path[7:].isdigit() and req.method == "PATCH":
+                if self.fail_rollback:
+                    return httpx.Response(500, json={"message": "boom"})
+                pr = self.pulls.get(int(path[7:]))
+                if pr is None:
+                    return httpx.Response(404, json={"message": "Not Found"})
+                pr["state"] = payload.get("state", pr["state"])
+                return httpx.Response(200, json=pr)
             if req.method == "PUT" and path == "/pulls/3/merge":
                 return httpx.Response(200, json={"sha": "d" * 40, "merged": True})
             result = {"id": 1}
@@ -133,6 +162,8 @@ class GitHubFixture:
             result = {"permission": self.permission}
         elif path == "/pulls":
             result = [PULL]
+        elif path.startswith("/pulls/") and path[7:].isdigit() and int(path[7:]) in self.pulls:
+            result = self.pulls[int(path[7:])]
         elif path == "/pulls/3":
             result = {**PULL, "draft": False, "changed_files": 1}
         elif path == "/pulls/3/files":

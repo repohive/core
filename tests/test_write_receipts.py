@@ -149,3 +149,74 @@ async def test_receipt_recording_is_idempotent_per_run_action(platform):
         )
     assert count == 1
     assert isinstance(acts, AgentActivities)
+
+
+async def _opened_pr_receipt(platform):
+    ref, acts = await run_until_write(platform, "fix")
+    await set_proposal_changes(platform, ref, {"src/main.py": "print('fixed')\n"})
+    await acts.execute_write_gate(ref)
+    (receipt,) = await receipts_for(platform, ref.run_id)
+    async with platform.app.state.db.tenant_session(ref.tenant_id) as s:
+        (await s.get(Tenant, ref.tenant_id)).plan = Plan.PRO
+    return ref, receipt
+
+
+async def test_rollback_closes_pr_and_deletes_head_branch(platform):
+    ref, receipt = await _opened_pr_receipt(platform)
+    branch = receipt.branch_name
+    assert branch in platform.github.branches
+    done = await platform.client.post(f"/api/v1/rollbacks/{receipt.id}/execute", json={})
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "rolled_back"
+    assert done.json()["rollback_pr_url"] == "https://github.com/acme/project/pull/17"
+    assert platform.github.pulls[17]["state"] == "closed"
+    assert platform.github.deleted_branches == [branch]
+    assert branch not in platform.github.branches
+    assert ("PATCH", "/pulls/17") in platform.github.requests
+
+
+async def test_rollback_is_idempotent_when_pr_closed_and_branch_gone(platform):
+    ref, receipt = await _opened_pr_receipt(platform)
+    platform.github.pulls[17]["state"] = "closed"
+    platform.github.branches.discard(receipt.branch_name)
+    done = await platform.client.post(f"/api/v1/rollbacks/{receipt.id}/execute", json={})
+    assert done.status_code == 200, done.text
+    assert done.json()["status"] == "rolled_back"
+    assert ("PATCH", "/pulls/17") not in platform.github.requests
+
+
+async def test_rollback_github_failure_leaves_receipt_active(platform):
+    ref, receipt = await _opened_pr_receipt(platform)
+    platform.github.fail_rollback = True
+    failed = await platform.client.post(f"/api/v1/rollbacks/{receipt.id}/execute", json={})
+    assert failed.status_code == 502, failed.text
+    (row,) = await receipts_for(platform, ref.run_id)
+    assert row.status == "active" and row.rolled_back_at is None
+    assert receipt.branch_name in platform.github.branches
+
+
+async def test_rollback_never_deletes_default_branch(platform):
+    ref, receipt = await _opened_pr_receipt(platform)
+    platform.github.pulls[17]["head"]["ref"] = "main"
+    refused = await platform.client.post(f"/api/v1/rollbacks/{receipt.id}/execute", json={})
+    assert refused.status_code == 409, refused.text
+    assert platform.github.pulls[17]["state"] == "open"
+    assert platform.github.deleted_branches == []
+    (row,) = await receipts_for(platform, ref.run_id)
+    assert row.status == "active"
+
+
+async def test_rollback_of_merged_pr_receipt_is_not_faked(platform):
+    github_writes(platform)
+    platform.github.policy["agents"]["review"]["autoMerge"] = {"paths": ["**"]}
+    platform.github.merge_path = "src/main.py"
+    ref, acts = await run_until_write(platform, "review")
+    await acts.execute_write_gate(ref)
+    (receipt,) = await receipts_for(platform, ref.run_id)
+    assert receipt.action_type == "pr_merged"
+    async with platform.app.state.db.tenant_session(ref.tenant_id) as s:
+        (await s.get(Tenant, ref.tenant_id)).plan = Plan.PRO
+    resp = await platform.client.post(f"/api/v1/rollbacks/{receipt.id}/execute", json={})
+    assert resp.status_code == 501, resp.text
+    (row,) = await receipts_for(platform, ref.run_id)
+    assert row.status == "active"

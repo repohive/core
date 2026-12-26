@@ -5,8 +5,10 @@ import io
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import Field
@@ -63,7 +65,9 @@ from .runtime import (
     workspace_access,
 )
 
-router = APIRouter(prefix="/api/v1", dependencies=[Depends(workspace_access)], tags=["control-plane"])
+router = APIRouter(
+    prefix="/api/v1", dependencies=[Depends(workspace_access)], tags=["control-plane"]
+)
 
 
 async def _actor_info(request: Request, s: Session) -> tuple[UUID | None, str]:
@@ -790,9 +794,7 @@ async def list_webhook_deliveries(
 ):
     rows = (
         await s.scalars(
-            scoped(s, WebhookDelivery)
-            .order_by(desc(WebhookDelivery.received_at))
-            .limit(limit)
+            scoped(s, WebhookDelivery).order_by(desc(WebhookDelivery.received_at)).limit(limit)
         )
     ).all()
     return [WebhookDeliveryDTO.model_validate(r) for r in rows]
@@ -1033,8 +1035,7 @@ async def restore_policy_snapshot(
         resource_type="policy_snapshot",
         resource_id=str(snap.id),
         summary=(
-            f"Restored {repo.full_name} policy to v{snap.version} "
-            f"(created v{restored.version})"
+            f"Restored {repo.full_name} policy to v{snap.version} (created v{restored.version})"
         ),
         metadata={
             "repo": repo.full_name,
@@ -1092,7 +1093,12 @@ async def set_kill_switch(data: KillSwitchInput, request: Request, s: Session):
             await s.scalars(
                 scoped(s, AgentRun).where(
                     AgentRun.status.in_(
-                        [RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.VERIFYING, RunStatus.WRITING]
+                        [
+                            RunStatus.QUEUED,
+                            RunStatus.RUNNING,
+                            RunStatus.VERIFYING,
+                            RunStatus.WRITING,
+                        ]
                     )
                 )
             )
@@ -1144,9 +1150,7 @@ async def set_kill_switch(data: KillSwitchInput, request: Request, s: Session):
 @router.get("/rollbacks", response_model=list[WriteActionReceiptDTO])
 async def list_rollbacks(s: Session):
     rows = (
-        await s.scalars(
-            scoped(s, WriteActionReceipt).order_by(desc(WriteActionReceipt.created_at))
-        )
+        await s.scalars(scoped(s, WriteActionReceipt).order_by(desc(WriteActionReceipt.created_at)))
     ).all()
     return [WriteActionReceiptDTO.model_validate(r) for r in rows]
 
@@ -1181,15 +1185,8 @@ async def execute_rollback(
         )
     )
 
-    pr_num = receipt.pr_number or 1
-    if strategy == "revert_merged_pr":
-        rollback_url = f"https://github.com/{receipt.repo_full_name}/pull/{pr_num + 1000}"
-    elif strategy == "close_pr_delete_branch":
-        rollback_url = f"https://github.com/{receipt.repo_full_name}/pull/{pr_num}"
-    else:
-        rollback_url = (
-            f"https://github.com/{receipt.repo_full_name}/commits/{receipt.base_sha or 'main'}"
-        )
+    rollback_url = await _perform_github_rollback(request, s, receipt, strategy)
+    pr_num = receipt.pr_number
 
     receipt.status = "rolled_back"
     receipt.rolled_back_at = datetime.now(UTC)
@@ -1215,6 +1212,114 @@ async def execute_rollback(
     )
     await s.flush()
     return WriteActionReceiptDTO.model_validate(receipt)
+
+
+class RollbackGitHubError(Exception):
+    """A GitHub call needed for rollback failed; the receipt must stay active."""
+
+
+async def _gh(
+    access: Any, method: str, path: str, *, permission: dict[str, str], payload: dict | None = None
+) -> httpx.Response:
+    try:
+        headers = await access.headers(**permission)
+        return await access.client.request(
+            method, access.prefix + path, json=payload, headers=headers
+        )
+    except httpx.HTTPError as exc:
+        raise RollbackGitHubError(f"GitHub request failed: {type(exc).__name__}") from exc
+    except Exception as exc:  # token minting / app credentials
+        raise RollbackGitHubError("Could not authenticate to GitHub as the installation") from exc
+
+
+def _ref_missing(response: httpx.Response) -> bool:
+    if response.status_code == 404:
+        return True
+    if response.status_code == 422:
+        try:
+            return "does not exist" in str(response.json().get("message", "")).lower()
+        except ValueError:
+            return False
+    return False
+
+
+async def _perform_github_rollback(
+    request: Request, s: Session, receipt: WriteActionReceipt, strategy: str
+) -> str | None:
+    """Carry out the rollback on GitHub. Raises HTTPException without touching the receipt on failure."""
+    if strategy != "close_pr_delete_branch":
+        raise HTTPException(
+            501,
+            f"Rollback strategy '{strategy}' is not implemented; no GitHub changes were made",
+        )
+    repo = await lookup(s, Repository, receipt.repo_id)
+    installation = await lookup(s, GithubInstallation, repo.installation_id)
+    if installation.suspended_at:
+        raise HTTPException(409, "GitHub App installation is suspended; cannot roll back on GitHub")
+    access = request.app.state.access(installation, repo)
+
+    pr_url: str | None = None
+    branch = receipt.branch_name
+    base_ref: str | None = None
+    try:
+        if receipt.pr_number:
+            got = await _gh(
+                access, "GET", f"/pulls/{receipt.pr_number}", permission={"pull_requests": "read"}
+            )
+            if got.status_code == 404:
+                raise HTTPException(404, f"Pull request #{receipt.pr_number} not found on GitHub")
+            if got.status_code >= 400:
+                raise RollbackGitHubError(
+                    f"GitHub returned {got.status_code} reading the pull request"
+                )
+            pr = got.json()
+            pr_url = (
+                pr.get("html_url")
+                or f"https://github.com/{repo.full_name}/pull/{receipt.pr_number}"
+            )
+            if pr.get("merged") or pr.get("merged_at"):
+                raise HTTPException(
+                    409,
+                    f"Pull request #{receipt.pr_number} is already merged; closing it cannot undo the merge",
+                )
+            head = pr.get("head") or {}
+            head_repo = (head.get("repo") or {}).get("full_name")
+            if head_repo and head_repo.lower() != repo.full_name.lower():
+                raise HTTPException(409, "Pull request head is on a fork; refusing to roll back")
+            base_ref = (pr.get("base") or {}).get("ref")
+            branch = head.get("ref") or branch
+            if branch and branch in ({repo.default_branch, base_ref} - {None}):
+                raise HTTPException(
+                    409, f"Refusing to delete protected branch '{branch}' on {repo.full_name}"
+                )
+            if pr.get("state") != "closed":
+                closed = await _gh(
+                    access,
+                    "PATCH",
+                    f"/pulls/{receipt.pr_number}",
+                    permission={"pull_requests": "write"},
+                    payload={"state": "closed"},
+                )
+                if closed.status_code >= 400:
+                    raise RollbackGitHubError(
+                        f"GitHub returned {closed.status_code} closing pull request #{receipt.pr_number}"
+                    )
+
+        if branch:
+            protected = {repo.default_branch, base_ref} - {None}
+            if branch in protected:
+                raise HTTPException(
+                    409, f"Refusing to delete protected branch '{branch}' on {repo.full_name}"
+                )
+            ref_path = "/git/refs/heads/" + quote(branch, safe="/")
+            deleted = await _gh(access, "DELETE", ref_path, permission={"contents": "write"})
+            if deleted.status_code >= 400 and not _ref_missing(deleted):
+                raise RollbackGitHubError(
+                    f"GitHub returned {deleted.status_code} deleting branch '{branch}'"
+                )
+    except RollbackGitHubError as exc:
+        raise HTTPException(502, f"Rollback failed on GitHub: {exc}") from exc
+    return pr_url
 
 
 CONSOLE_DECISION = "console_decision"
