@@ -13,7 +13,7 @@
   <a href="https://github.com/apps/repohive"><img alt="RepoHive GitHub App" src="https://img.shields.io/badge/GitHub%20App-RepoHive-181816?style=flat-square&logo=github&logoColor=F7F5F0" /></a>
   </p>
   <p>
-    <a href="https://repohive.stashdev.com">Website</a> &nbsp;•&nbsp;
+    <a href="https://repohive.stashdev.com/?redirect=false">Website</a> &nbsp;•&nbsp;
     <a href="https://platform.repohive.stashdev.com">Platform</a> &nbsp;•&nbsp;
     <a href="https://docs.repohive.stashdev.com">Docs</a> &nbsp;•&nbsp;
     <a href="https://github.com/apps/repohive">GitHub App</a>
