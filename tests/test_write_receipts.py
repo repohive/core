@@ -217,6 +217,6 @@ async def test_rollback_of_merged_pr_receipt_is_not_faked(platform):
     async with platform.app.state.db.tenant_session(ref.tenant_id) as s:
         (await s.get(Tenant, ref.tenant_id)).plan = Plan.PRO
     resp = await platform.client.post(f"/api/v1/rollbacks/{receipt.id}/execute", json={})
-    assert resp.status_code == 501, resp.text
+    assert resp.status_code == 409, resp.text
     (row,) = await receipts_for(platform, ref.run_id)
     assert row.status == "active"

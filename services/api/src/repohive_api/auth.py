@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import secrets
+import smtplib
+from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
 from typing import Annotated
 from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
@@ -24,6 +28,7 @@ from repohive_contracts.api import InstallationSummaryDTO
 from repohive_contracts.core import Contract
 from repohive_db import (
     GithubInstallation,
+    PasswordResetToken,
     ProviderKey,
     Repository,
     Tenant,
@@ -657,3 +662,132 @@ async def github_oauth_callback(request: Request, code: str = Query(...), state:
     redirect = RedirectResponse(_oauth_destination(parsed.get("next"), settings), status_code=302)
     _set_session_cookie(redirect, token, settings)
     return redirect
+
+
+class ForgotPasswordInput(Contract):
+    email: str = Field(min_length=3, max_length=254)
+
+
+class ForgotPasswordResponseDTO(Contract):
+    status: str = "ok"
+    message: str
+
+
+class ResetPasswordInput(Contract):
+    token: str = Field(min_length=10, max_length=256)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class ResetPasswordResponseDTO(Contract):
+    status: str = "password_reset"
+
+
+def _send_reset_email_sync(settings, to_email: str, reset_url: str) -> None:
+    msg = EmailMessage()
+    msg["Subject"] = "Reset your RepoHive password"
+    msg["From"] = settings.smtp_from
+    msg["To"] = to_email
+    msg.set_content(
+        f"You requested a password reset for your RepoHive account.\n\n"
+        f"Open this link within 30 minutes to choose a new password:\n{reset_url}\n\n"
+        f"If you did not request this, you can safely ignore this email.\n"
+    )
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as client:
+        if settings.smtp_use_tls:
+            client.starttls()
+        if settings.smtp_username:
+            client.login(settings.smtp_username, settings.smtp_password.get_secret_value())
+        client.send_message(msg)
+
+
+@router.post("/forgot-password", response_model=ForgotPasswordResponseDTO)
+async def forgot_password(data: ForgotPasswordInput, request: Request):
+    email = data.email.strip().lower()
+    settings = request.app.state.settings
+    db = request.app.state.db
+    generic = ForgotPasswordResponseDTO(
+        status="ok",
+        message="If an account with that email exists, a password reset link has been sent.",
+    )
+
+    raw_token: str | None = None
+    user_id: UUID | None = None
+    async with db.raw_session() as raw:
+        user = await raw.scalar(select(User).where(User.email == email))
+        if user is not None and user.password_hash:
+            raw_token = f"rst_{secrets.token_urlsafe(32)}"
+            user_id = user.id
+            raw.add(
+                PasswordResetToken(
+                    user_id=user.id,
+                    token_hash=hash_session_token(raw_token),
+                    expires_at=datetime.now(UTC) + timedelta(minutes=30),
+                )
+            )
+            await raw.flush()
+
+    if raw_token is not None and user_id is not None:
+        reset_url = f"{settings.dashboard_url.rstrip('/')}/reset-password?token={raw_token}"
+        if settings.smtp_host:
+            try:
+                await asyncio.to_thread(_send_reset_email_sync, settings, email, reset_url)
+            except Exception:
+                import structlog
+
+                structlog.get_logger().warning(
+                    "auth.password_reset.smtp_failed", user_id=str(user_id)
+                )
+        else:
+            import structlog
+
+            structlog.get_logger().info(
+                "auth.password_reset.token_issued_no_smtp", user_id=str(user_id)
+            )
+    return generic
+
+
+@router.post("/reset-password", response_model=ResetPasswordResponseDTO)
+async def reset_password(data: ResetPasswordInput, request: Request):
+    db = request.app.state.db
+    token_hash = hash_session_token(data.token.strip())
+    now = datetime.now(UTC)
+
+    async with db.raw_session() as raw:
+        record = await raw.scalar(
+            select(PasswordResetToken).where(PasswordResetToken.token_hash == token_hash)
+        )
+        if record is None or record.used_at is not None:
+            raise HTTPException(400, "Password reset token is invalid or already used")
+        exp = record.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=UTC)
+        if exp <= now:
+            raise HTTPException(400, "Password reset token has expired")
+
+        user = await raw.get(User, record.user_id)
+        if user is None:
+            raise HTTPException(400, "Account not found")
+        user.password_hash = hash_password(data.new_password)
+        record.used_at = now
+        # Revoke all existing sessions for this user across all workspaces.
+        memberships = (
+            await raw.scalars(
+                select(TenantMembership.tenant_id).where(TenantMembership.user_id == user.id)
+            )
+        ).all()
+        tenant_set = set(memberships)
+        if user.default_tenant_id is not None:
+            tenant_set.add(user.default_tenant_id)
+        target_uid = user.id
+        await raw.flush()
+
+    for tid in tenant_set:
+        async with db.tenant_session(tid) as ts:
+            await ts.execute(
+                delete(UserSession).where(
+                    UserSession.tenant_id == tid,
+                    UserSession.user_id == target_uid,
+                )
+            )
+
+    return ResetPasswordResponseDTO(status="password_reset")

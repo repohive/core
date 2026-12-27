@@ -107,7 +107,7 @@ async def sync_installation(s, event, request: Request, *, hosted_app_configured
     return True
 
 
-async def trigger(s, request, event_name, event, delivery):
+async def trigger(s, request, event_name, event, delivery, *, replay: bool = False):
     repo = await s.scalar(scoped(s, Repository).where(Repository.github_id == event.repository.id))
     if not repo or not repo.enabled or repo.paused:
         return None
@@ -206,7 +206,9 @@ async def trigger(s, request, event_name, event, delivery):
         base_branch=base_branch,
         request="\n".join(filter(None, [title, body, value if kind == "command" else None])),
     )
-    return await queue_run(request, s, repo, agent, kind, reader.base_sha, context, delivery)
+    return await queue_run(
+        request, s, repo, agent, kind, reader.base_sha, context, delivery, replay=replay
+    )
 
 
 async def _linked_tenant(db: Database, default_tenant_id: UUID, body: bytes) -> UUID | None:
@@ -293,11 +295,30 @@ async def github(
         raise HTTPException(400, "Missing delivery or event header")
     run_id = None
     rejection = None
+    try:
+        parsed_payload = json.loads(body)
+        if not isinstance(parsed_payload, dict):
+            parsed_payload = None
+    except ValueError:
+        parsed_payload = None
+    repo_full_name = (
+        (parsed_payload.get("repository") or {}).get("full_name")
+        if isinstance(parsed_payload, dict)
+        and isinstance(parsed_payload.get("repository"), dict)
+        else None
+    )
     async with request.app.state.db.tenant_session(tid) as s:
         insert = pg_insert if s.get_bind().dialect.name == "postgresql" else sqlite_insert
         delivery_id = await s.scalar(
             insert(WebhookDelivery)
-            .values(id=uuid4(), tenant_id=tid, delivery_id=x_github_delivery, event=x_github_event)
+            .values(
+                id=uuid4(),
+                tenant_id=tid,
+                delivery_id=x_github_delivery,
+                event=x_github_event,
+                repo_full_name=repo_full_name,
+                payload_json=parsed_payload,
+            )
             .on_conflict_do_nothing(index_elements=["delivery_id"])
             .returning(WebhookDelivery.id)
         )
@@ -343,3 +364,46 @@ async def github(
     if run_id and not await dispatch(request, run_id, tid):
         raise HTTPException(503, "Workflow dispatch pending")
     return response
+
+async def replay_stored_webhook(
+    request: Request,
+    s,
+    delivery: WebhookDelivery,
+) -> tuple[str, UUID | None, str | None]:
+    """Re-process a stored webhook delivery through the real dispatch logic."""
+    payload = delivery.payload_json
+    if not isinstance(payload, dict):
+        return "failed", None, "Stored webhook payload is missing"
+
+    base_event = delivery.event.split(".", 1)[0]
+    model = WEBHOOK_MODELS.get(base_event)
+    if model is None:
+        return "replayed", None, None
+
+    try:
+        event = model.model_validate(payload)
+    except ValidationError as exc:
+        if "installation" not in payload or "sender" not in payload:
+            return "replayed", None, None
+        msg = exc.errors()[0].get("msg", "validation error") if exc.errors() else "validation error"
+        return "failed", None, f"Invalid stored webhook payload: {msg}"
+
+    settings = request.app.state.settings
+    server = github_app_credentials(settings)
+    if isinstance(event, (InstallationPayload, InstallationRepositoriesPayload)):
+        try:
+            await sync_installation(s, event, request, hosted_app_configured=server.configured)
+        except HTTPException as exc:
+            return "failed", None, str(exc.detail)
+        return "replayed", None, None
+
+    try:
+        run = await trigger(s, request, base_event, event, delivery, replay=True)
+    except PermissionError as exc:
+        return "failed", None, str(exc)
+    except HTTPException as exc:
+        return "failed", None, str(exc.detail)
+    except Exception as exc:
+        return "failed", None, f"{type(exc).__name__}: {exc}"
+
+    return "replayed", (run.id if run else None), None

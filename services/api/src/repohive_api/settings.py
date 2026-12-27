@@ -39,6 +39,12 @@ class ApiSettings(BaseSettings, GitHubAppSettings):
     dev_auth: bool = False
     provider_wrapping_keys: dict[str, SecretStr] = {}
     provider_key_version: str = "1"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: SecretStr = SecretStr("")
+    smtp_from: str = "no-reply@repohive.stashdev.com"
+    smtp_use_tls: bool = True
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     def __init__(self, **values):

@@ -271,6 +271,8 @@ class WebhookDeliveryDTO(Contract):
     payload_json: dict[str, Any] | None = None
     replayed_count: int = 0
     received_at: datetime
+    triggered_run_id: UUID | None = None
+    replay_error: str | None = None
 
 
 class WriteActionReceiptDTO(Contract):

@@ -371,3 +371,33 @@ class MobilePushToken(Scoped, Base):
     __table_args__ = (
         Index("ix_mobile_push_tokens_tenant_enabled", "tenant_id", "enabled"),
     )
+
+
+class WorkspaceInvite(Scoped, Base):
+    __tablename__ = "workspace_invites"
+    email: Mapped[str | None] = mapped_column(default=None, index=True)
+    role: Mapped[str] = mapped_column(default="maintainer")
+    token_hash: Mapped[str] = mapped_column(unique=True, index=True)
+    created_by_user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_by_email: Mapped[str]
+    expires_at: Mapped[datetime]
+    accepted_at: Mapped[datetime | None] = mapped_column(default=None)
+    accepted_by_user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(default=None)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    __table_args__ = (Index("ix_workspace_invites_tenant_created", "tenant_id", "created_at"),)
+
+
+class PasswordResetToken(Identity, Base):
+    __tablename__ = "password_reset_tokens"
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    token_hash: Mapped[str] = mapped_column(unique=True, index=True)
+    expires_at: Mapped[datetime]
+    used_at: Mapped[datetime | None] = mapped_column(default=None)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())

@@ -139,7 +139,7 @@ async def test_paywall_enforcement_beta_flags_and_dev_plan_switcher(tmp_path):
         assert sw_pro.json()["features"][FeatureKey.OPS_ROLLBACK_PR.value]["allowed"] is True
         assert sw_pro.json()["features"][FeatureKey.OPS_KILL_SWITCH.value]["allowed"] is False
 
-        stream_resp = await client.get("/api/v1/logs/stream")
+        stream_resp = await client.get("/api/v1/logs/stream?once=1")
         assert stream_resp.status_code == 200
         assert "text/event-stream" in stream_resp.headers["content-type"]
         assert "event: log" in stream_resp.text

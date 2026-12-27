@@ -51,7 +51,17 @@ async def preflight_new_repository_run(request: Request, s) -> None:
 
 
 async def queue_run(
-    request, s, repo, agent: AgentName, trigger, base_sha, context, delivery=None, task_id=None
+    request,
+    s,
+    repo,
+    agent: AgentName,
+    trigger,
+    base_sha,
+    context,
+    delivery=None,
+    task_id=None,
+    *,
+    replay: bool = False,
 ):
     tid = s.info["tenant_id"]
     tenant = await lock_repository_scheduling(s)
@@ -83,7 +93,7 @@ async def queue_run(
         )
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
-    run_id = uuid5(tid, f"{delivery.delivery_id}/{agent}") if delivery else uuid4()
+    run_id = uuid5(tid, f"{delivery.delivery_id}/{agent}") if (delivery and not replay) else uuid4()
     run = AgentRun(
         id=run_id,
         tenant_id=tid,
@@ -94,7 +104,7 @@ async def queue_run(
         workflow_id=f"repohive/{tid}/{run_id}",
         base_sha=base_sha,
         task_id=task_id,
-        delivery_id=delivery.id if delivery else None,
+        delivery_id=delivery.id if (delivery and not replay) else None,
     )
     s.add(run)
     await s.flush()

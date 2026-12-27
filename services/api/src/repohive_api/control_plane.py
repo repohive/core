@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
@@ -56,6 +58,7 @@ from sqlalchemy import desc, func, select
 
 from .mobile_push import send_tenant_push
 from .repo_activation import locked_repository, locked_workspace, require_repo_manager
+from .runs import dispatch
 from .runtime import (
     Session,
     WorkflowNotRunning,
@@ -64,6 +67,7 @@ from .runtime import (
     scoped,
     workspace_access,
 )
+from .webhooks import replay_stored_webhook
 
 router = APIRouter(
     prefix="/api/v1", dependencies=[Depends(workspace_access)], tags=["control-plane"]
@@ -766,19 +770,66 @@ async def list_logs(
     dependencies=[require_feature(FeatureKey.OPS_LIVE_LOGS)],
 )
 async def stream_logs(
+    request: Request,
     s: Session,
     repo_id: UUID | None = None,
     agent: AgentName | None = None,
+    once: bool = False,
+    max_polls: Annotated[int | None, Query(ge=1, le=1000)] = None,
+    poll_interval: Annotated[float, Query(ge=0.05, le=10.0)] = 1.5,
 ):
-    tenant = await s.get(Tenant, s.info["tenant_id"])
+    tid: UUID = s.info["tenant_id"]
+    tenant = await s.get(Tenant, tid)
     if tenant is None:
         raise HTTPException(404, "Tenant not found")
-    entries = await _collect_logs(s, plan=tenant.plan, repo_id=repo_id, agent=agent, limit=25)
+    plan = tenant.plan
+    initial_entries = await _collect_logs(s, plan=plan, repo_id=repo_id, agent=agent, limit=25)
+    db = request.app.state.db
 
     async def _gen():
-        for entry in entries:
+        seen_ids: set[str] = set()
+        last_ts: datetime | None = None
+        for entry in initial_entries:
+            seen_ids.add(entry.id)
+            if last_ts is None or entry.timestamp > last_ts:
+                last_ts = entry.timestamp
             yield f"event: log\ndata: {entry.model_dump_json()}\n\n"
         yield f"event: heartbeat\ndata: {json.dumps({'ts': datetime.now(UTC).isoformat()})}\n\n"
+        if once:
+            return
+
+        polls = 0
+        last_keepalive = time.monotonic()
+        while True:
+            if max_polls is not None and polls >= max_polls:
+                break
+            if await request.is_disconnected():
+                break
+            await asyncio.sleep(poll_interval)
+            if await request.is_disconnected():
+                break
+            polls += 1
+            async with db.tenant_session(tid) as poll_s:
+                latest = await _collect_logs(
+                    poll_s, plan=plan, repo_id=repo_id, agent=agent, limit=25
+                )
+            new_entries = [
+                e
+                for e in latest
+                if e.id not in seen_ids and (last_ts is None or e.timestamp >= last_ts)
+            ]
+            # Emit oldest-first among newly discovered entries
+            for entry in reversed(new_entries):
+                seen_ids.add(entry.id)
+                if last_ts is None or entry.timestamp > last_ts:
+                    last_ts = entry.timestamp
+                yield f"event: log\ndata: {entry.model_dump_json()}\n\n"
+            if len(seen_ids) > 2000:
+                seen_ids = {e.id for e in latest}
+            now_mono = time.monotonic()
+            if now_mono - last_keepalive >= 15.0:
+                last_keepalive = now_mono
+                yield ": keepalive\n\n"
 
     return StreamingResponse(
         _gen(),
@@ -808,36 +859,59 @@ async def list_webhook_deliveries(
 async def replay_webhook_delivery(
     delivery_id: str,
     request: Request,
-    s: Session,
 ):
-    row = await s.scalar(
-        scoped(s, WebhookDelivery).where(WebhookDelivery.delivery_id == delivery_id)
-    )
-    if row is None:
-        try:
-            row = await s.scalar(
-                scoped(s, WebhookDelivery).where(WebhookDelivery.id == UUID(delivery_id))
-            )
-        except ValueError:
-            row = None
-    if row is None:
-        raise HTTPException(404, "Webhook delivery not found")
+    tid: UUID = request.state.tenant_id
+    async with request.app.state.db.tenant_session(tid) as s:
+        row = await s.scalar(
+            scoped(s, WebhookDelivery).where(WebhookDelivery.delivery_id == delivery_id)
+        )
+        if row is None:
+            try:
+                row = await s.scalar(
+                    scoped(s, WebhookDelivery).where(WebhookDelivery.id == UUID(delivery_id))
+                )
+            except ValueError:
+                row = None
+        if row is None:
+            raise HTTPException(404, "Webhook delivery not found")
 
-    row.replayed_count = (row.replayed_count or 0) + 1
-    row.status = "replayed"
-    uid, email = await _actor_info(request, s)
-    await record_audit_log(
-        s,
-        actor_user_id=uid,
-        actor_email=email,
-        action="webhook.replayed",
-        resource_type="webhook_delivery",
-        resource_id=row.delivery_id,
-        summary=f"Replayed webhook {row.event} ({row.delivery_id})",
-        metadata={"event": row.event, "replayed_count": row.replayed_count},
+        outcome, triggered_run_id, replay_error = await replay_stored_webhook(request, s, row)
+        row.replayed_count = (row.replayed_count or 0) + 1
+        row.status = outcome
+        uid, email = await _actor_info(request, s)
+        await record_audit_log(
+            s,
+            actor_user_id=uid,
+            actor_email=email,
+            action="webhook.replayed",
+            resource_type="webhook_delivery",
+            resource_id=row.delivery_id,
+            summary=f"Replayed webhook {row.event} ({row.delivery_id}) -> {outcome}",
+            metadata={
+                "event": row.event,
+                "replayed_count": row.replayed_count,
+                "status": outcome,
+                "triggered_run_id": str(triggered_run_id) if triggered_run_id else None,
+                "error": replay_error,
+            },
+        )
+        await s.flush()
+        row_id = row.id
+        dto = WebhookDeliveryDTO.model_validate(row)
+
+    if triggered_run_id is not None:
+        dispatched = await dispatch(request, triggered_run_id, tid)
+        if not dispatched:
+            replay_error = "Workflow dispatch pending"
+            dto = dto.model_copy(update={"status": "failed", "replay_error": replay_error})
+            async with request.app.state.db.tenant_session(tid) as err_s:
+                err_row = await err_s.get(WebhookDelivery, row_id)
+                if err_row is not None:
+                    err_row.status = "failed"
+            return dto
+    return dto.model_copy(
+        update={"triggered_run_id": triggered_run_id, "replay_error": replay_error}
     )
-    await s.flush()
-    return WebhookDeliveryDTO.model_validate(row)
 
 
 @router.get(
@@ -972,25 +1046,14 @@ async def policy_history(repo_id: UUID, s: Session):
     return [PolicySnapshotDTO.model_validate(r) for r in rows]
 
 
-@router.post(
-    "/repos/{repo_id}/policy/restore/{snapshot_id}",
-    response_model=PolicySnapshotDTO,
-)
-async def restore_policy_snapshot(
-    repo_id: UUID,
-    snapshot_id: UUID,
-    request: Request,
+async def _apply_policy_snapshot_restore(
     s: Session,
-):
-    repo = await lookup(s, Repository, repo_id)
-    snap = await s.scalar(
-        scoped(s, PolicySnapshot).where(
-            PolicySnapshot.id == snapshot_id, PolicySnapshot.repo_id == repo_id
-        )
-    )
-    if snap is None:
-        raise HTTPException(404, "Policy snapshot not found")
-
+    request: Request,
+    repo_id: UUID,
+    snap: PolicySnapshot,
+    *,
+    note: str | None = None,
+) -> tuple[PolicySnapshot, UUID | None, str]:
     cfg = await s.scalar(
         scoped(s, RepoConfig).where(
             RepoConfig.repo_id == repo_id, RepoConfig.base_sha == "dashboard"
@@ -1024,9 +1087,31 @@ async def restore_policy_snapshot(
         version=max_ver + 1,
         policy_json=snap.policy_json,
         created_by_email=email,
-        note=f"Restored from policy v{snap.version}",
+        note=note or f"Restored from policy v{snap.version}",
     )
     s.add(restored)
+    return restored, uid, email
+
+@router.post(
+    "/repos/{repo_id}/policy/restore/{snapshot_id}",
+    response_model=PolicySnapshotDTO,
+)
+async def restore_policy_snapshot(
+    repo_id: UUID,
+    snapshot_id: UUID,
+    request: Request,
+    s: Session,
+):
+    repo = await lookup(s, Repository, repo_id)
+    snap = await s.scalar(
+        scoped(s, PolicySnapshot).where(
+            PolicySnapshot.id == snapshot_id, PolicySnapshot.repo_id == repo_id
+        )
+    )
+    if snap is None:
+        raise HTTPException(404, "Policy snapshot not found")
+
+    restored, uid, email = await _apply_policy_snapshot_restore(s, request, repo_id, snap)
     await record_audit_log(
         s,
         actor_user_id=uid,
@@ -1243,20 +1328,310 @@ def _ref_missing(response: httpx.Response) -> bool:
     return False
 
 
+async def _perform_revert_merged_pr(
+    access: Any, repo: Repository, receipt: WriteActionReceipt
+) -> str:
+    """Create a real GitHub revert PR for a merged pull request."""
+    merge_sha = receipt.merge_commit_sha
+    base_ref: str | None = repo.default_branch
+    pr_title: str = (
+        f"Revert PR #{receipt.pr_number}" if receipt.pr_number else "Revert merged change"
+    )
+    try:
+        if receipt.pr_number:
+            got = await _gh(
+                access,
+                "GET",
+                f"/pulls/{receipt.pr_number}",
+                permission={"pull_requests": "read"},
+            )
+            if got.status_code == 404:
+                raise HTTPException(
+                    404, f"Pull request #{receipt.pr_number} not found on GitHub"
+                )
+            if got.status_code >= 400:
+                raise RollbackGitHubError(
+                    f"GitHub returned {got.status_code} reading pull request #{receipt.pr_number}"
+                )
+            pr = got.json()
+            if not (pr.get("merged") or pr.get("merged_at")):
+                raise HTTPException(
+                    409,
+                    f"Pull request #{receipt.pr_number} is not merged; cannot revert a non-merged PR",
+                )
+            merge_sha = pr.get("merge_commit_sha") or merge_sha
+            base_ref = (pr.get("base") or {}).get("ref") or base_ref
+            if pr.get("title"):
+                pr_title = f'Revert "{pr["title"]}" (#{receipt.pr_number})'
+
+        if not merge_sha or not base_ref:
+            raise HTTPException(
+                409,
+                "Missing merge commit SHA or base branch; cannot create revert PR",
+            )
+
+        commit_res = await _gh(
+            access, "GET", f"/git/commits/{merge_sha}", permission={"contents": "read"}
+        )
+        if commit_res.status_code == 404:
+            raise HTTPException(409, f"Merge commit {merge_sha[:7]} not found on GitHub")
+        if commit_res.status_code >= 400:
+            raise RollbackGitHubError(
+                f"GitHub returned {commit_res.status_code} reading merge commit"
+            )
+        parents = commit_res.json().get("parents") or []
+        if not parents:
+            raise HTTPException(409, "Merge commit has no parent commit to revert against")
+        parent_sha = parents[0]["sha"]
+
+        cmp_res = await _gh(
+            access,
+            "GET",
+            f"/compare/{parent_sha}...{merge_sha}",
+            permission={"contents": "read"},
+        )
+        if cmp_res.status_code >= 400:
+            raise RollbackGitHubError(
+                f"GitHub returned {cmp_res.status_code} comparing merge commit changes"
+            )
+        changed_files = cmp_res.json().get("files") or []
+        if not changed_files:
+            raise HTTPException(409, "Merge commit contains no file changes to revert")
+
+        ref_res = await _gh(
+            access,
+            "GET",
+            "/git/ref/heads/" + quote(base_ref, safe="/"),
+            permission={"contents": "read"},
+        )
+        if ref_res.status_code == 404:
+            raise HTTPException(409, f"Base branch '{base_ref}' not found on GitHub")
+        if ref_res.status_code >= 400:
+            raise RollbackGitHubError(
+                f"GitHub returned {ref_res.status_code} reading base branch '{base_ref}'"
+            )
+        base_tip_sha = ref_res.json()["object"]["sha"]
+
+        base_commit_res = await _gh(
+            access, "GET", f"/git/commits/{base_tip_sha}", permission={"contents": "read"}
+        )
+        if base_commit_res.status_code >= 400:
+            raise RollbackGitHubError(
+                f"GitHub returned {base_commit_res.status_code} reading base tip commit"
+            )
+        base_tree_sha = base_commit_res.json()["tree"]["sha"]
+
+        parent_tree_res = await _gh(
+            access,
+            "GET",
+            f"/git/trees/{parent_sha}?recursive=1",
+            permission={"contents": "read"},
+        )
+        base_tree_res = await _gh(
+            access,
+            "GET",
+            f"/git/trees/{base_tip_sha}?recursive=1",
+            permission={"contents": "read"},
+        )
+        if parent_tree_res.status_code >= 400 or base_tree_res.status_code >= 400:
+            raise RollbackGitHubError("GitHub failed reading repository trees for revert")
+
+        parent_blobs = {
+            item["path"]: item
+            for item in (parent_tree_res.json().get("tree") or [])
+            if item.get("type") == "blob"
+        }
+        base_blobs = {
+            item["path"]: item
+            for item in (base_tree_res.json().get("tree") or [])
+            if item.get("type") == "blob"
+        }
+
+        tree_entries: list[dict[str, Any]] = []
+        for f in changed_files:
+            path = f["filename"]
+            status = f.get("status", "modified")
+            merged_blob_sha = f.get("sha")
+            cur = base_blobs.get(path)
+            if status == "added":
+                if cur is not None and merged_blob_sha and cur["sha"] != merged_blob_sha:
+                    raise HTTPException(
+                        409,
+                        f"Revert conflict: '{path}' was modified on '{base_ref}' after merge",
+                    )
+                tree_entries.append(
+                    {"path": path, "mode": "100644", "type": "blob", "sha": None}
+                )
+            elif status == "removed":
+                if cur is not None:
+                    raise HTTPException(
+                        409,
+                        f"Revert conflict: '{path}' was recreated on '{base_ref}' after merge",
+                    )
+                prior = parent_blobs.get(path)
+                if prior is None:
+                    raise HTTPException(
+                        409, f"Revert conflict: prior blob for '{path}' not found"
+                    )
+                tree_entries.append(
+                    {
+                        "path": path,
+                        "mode": prior.get("mode", "100644"),
+                        "type": "blob",
+                        "sha": prior["sha"],
+                    }
+                )
+            elif status == "renamed":
+                prev_path = f.get("previous_filename")
+                if cur is None or (merged_blob_sha and cur["sha"] != merged_blob_sha):
+                    raise HTTPException(
+                        409,
+                        f"Revert conflict: '{path}' changed on '{base_ref}' after merge",
+                    )
+                if not prev_path or prev_path in base_blobs:
+                    raise HTTPException(
+                        409,
+                        f"Revert conflict: original path '{prev_path}' already exists on '{base_ref}'",
+                    )
+                prior = parent_blobs.get(prev_path)
+                if prior is None:
+                    raise HTTPException(
+                        409, f"Revert conflict: prior blob for '{prev_path}' not found"
+                    )
+                tree_entries.append(
+                    {"path": path, "mode": "100644", "type": "blob", "sha": None}
+                )
+                tree_entries.append(
+                    {
+                        "path": prev_path,
+                        "mode": prior.get("mode", "100644"),
+                        "type": "blob",
+                        "sha": prior["sha"],
+                    }
+                )
+            else:
+                if cur is None or (merged_blob_sha and cur["sha"] != merged_blob_sha):
+                    raise HTTPException(
+                        409,
+                        f"Revert conflict: '{path}' was modified on '{base_ref}' after merge",
+                    )
+                prior = parent_blobs.get(path)
+                if prior is None:
+                    raise HTTPException(
+                        409, f"Revert conflict: prior blob for '{path}' not found"
+                    )
+                tree_entries.append(
+                    {
+                        "path": path,
+                        "mode": prior.get("mode", "100644"),
+                        "type": "blob",
+                        "sha": prior["sha"],
+                    }
+                )
+
+        new_tree_res = await _gh(
+            access,
+            "POST",
+            "/git/trees",
+            permission={"contents": "write"},
+            payload={"base_tree": base_tree_sha, "tree": tree_entries},
+        )
+        if new_tree_res.status_code >= 400:
+            raise RollbackGitHubError(
+                f"GitHub returned {new_tree_res.status_code} creating revert tree"
+            )
+        new_tree_sha = new_tree_res.json()["sha"]
+
+        new_commit_res = await _gh(
+            access,
+            "POST",
+            "/git/commits",
+            permission={"contents": "write"},
+            payload={
+                "message": f"{pr_title}\n\nThis reverts commit {merge_sha}.",
+                "tree": new_tree_sha,
+                "parents": [base_tip_sha],
+            },
+        )
+        if new_commit_res.status_code >= 400:
+            raise RollbackGitHubError(
+                f"GitHub returned {new_commit_res.status_code} creating revert commit"
+            )
+        new_commit_sha = new_commit_res.json()["sha"]
+
+        pr_tag = str(receipt.pr_number) if receipt.pr_number else merge_sha[:7]
+        revert_branch = f"repohive/revert/pr-{pr_tag}-{str(receipt.id)[:8]}"
+        new_ref_res = await _gh(
+            access,
+            "POST",
+            "/git/refs",
+            permission={"contents": "write"},
+            payload={"ref": f"refs/heads/{revert_branch}", "sha": new_commit_sha},
+        )
+        if new_ref_res.status_code >= 400:
+            raise RollbackGitHubError(
+                f"GitHub returned {new_ref_res.status_code} creating revert branch '{revert_branch}'"
+            )
+
+        pr_res = await _gh(
+            access,
+            "POST",
+            "/pulls",
+            permission={"pull_requests": "write"},
+            payload={
+                "title": pr_title,
+                "head": revert_branch,
+                "base": base_ref,
+                "body": f"Automated 1-click rollback reverting commit {merge_sha} via RepoHive receipt `{receipt.id}`.",
+            },
+        )
+        if pr_res.status_code >= 400:
+            raise RollbackGitHubError(
+                f"GitHub returned {pr_res.status_code} opening revert pull request"
+            )
+        return pr_res.json().get("html_url") or f"https://github.com/{repo.full_name}/pulls"
+    except RollbackGitHubError as exc:
+        raise HTTPException(502, f"Rollback failed on GitHub: {exc}") from exc
+
 async def _perform_github_rollback(
     request: Request, s: Session, receipt: WriteActionReceipt, strategy: str
 ) -> str | None:
     """Carry out the rollback on GitHub. Raises HTTPException without touching the receipt on failure."""
-    if strategy != "close_pr_delete_branch":
+    if strategy == "restore_policy":
+        snaps = (
+            await s.scalars(
+                scoped(s, PolicySnapshot)
+                .where(PolicySnapshot.repo_id == receipt.repo_id)
+                .order_by(desc(PolicySnapshot.version))
+                .limit(2)
+            )
+        ).all()
+        if len(snaps) < 2:
+            raise HTTPException(
+                409,
+                "No prior policy snapshot exists for this repository to restore",
+            )
+        await _apply_policy_snapshot_restore(
+            s,
+            request,
+            receipt.repo_id,
+            snaps[1],
+            note=f"Rolled back to policy v{snaps[1].version} via receipt {receipt.id}",
+        )
+        return None
+
+    if strategy not in {"close_pr_delete_branch", "revert_merged_pr"}:
         raise HTTPException(
-            501,
-            f"Rollback strategy '{strategy}' is not implemented; no GitHub changes were made",
+            400,
+            f"Unknown rollback strategy '{strategy}'",
         )
     repo = await lookup(s, Repository, receipt.repo_id)
     installation = await lookup(s, GithubInstallation, repo.installation_id)
     if installation.suspended_at:
         raise HTTPException(409, "GitHub App installation is suspended; cannot roll back on GitHub")
     access = request.app.state.access(installation, repo)
+    if strategy == "revert_merged_pr":
+        return await _perform_revert_merged_pr(access, repo, receipt)
 
     pr_url: str | None = None
     branch = receipt.branch_name
