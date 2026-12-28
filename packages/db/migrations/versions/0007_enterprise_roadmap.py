@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision = "0007_enterprise_roadmap"
-down_revision = "0006_team_invites_password_reset"
+revision = "0007"
+down_revision = "0006"
 branch_labels = None
 depends_on = None
 
