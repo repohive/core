@@ -20,7 +20,20 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from temporalio.client import Client
 
-from . import admin, auth, control_plane, mobile_push, routes, setup_routes, team, webhooks
+from . import (
+    admin,
+    alerts,
+    auth,
+    control_plane,
+    mobile_push,
+    routes,
+    sandbox_runner,
+    schedules,
+    setup_routes,
+    sso,
+    team,
+    webhooks,
+)
 from .runs import dispatch
 from .runtime import ApiDependencies, MemoryStarter, TemporalStarter, scoped, tenant_ids
 from .settings import ApiSettings
@@ -129,12 +142,16 @@ def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None
                 app.state.starter = starter or MemoryStarter()
                 app.state.temporal = starter.client if isinstance(starter, TemporalStarter) else None
                 recovery = asyncio.create_task(recover_dispatches(app))
+                scheduler = asyncio.create_task(schedules.run_schedule_ticker(app))
                 try:
                     yield
                 finally:
                     recovery.cancel()
+                    scheduler.cancel()
                     with suppress(asyncio.CancelledError):
                         await recovery
+                    with suppress(asyncio.CancelledError):
+                        await scheduler
         finally:
             if deps.database is None:
                 await db.engine.dispose()
@@ -185,5 +202,11 @@ def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None
     app.include_router(control_plane.router)
     app.include_router(mobile_push.router)
     app.include_router(team.router)
+    app.include_router(alerts.router)
+    app.include_router(schedules.router)
+    app.include_router(sandbox_runner.router)
+    app.include_router(sso.router)
+    app.include_router(sso.public_router)
+    app.include_router(sso.scim_router)
     telemetry.instrument(app=app)
     return app

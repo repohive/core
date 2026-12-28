@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 import signal
 from contextlib import suppress
 from functools import partial
@@ -7,13 +8,14 @@ from uuid import UUID, uuid4
 
 import httpx
 from pydantic import SecretStr
-from repohive_db import Database, WorkspaceSettings
+from repohive_db import Database, SandboxRunnerConfig, WorkspaceSettings
 from repohive_db.github_app import signing_credentials
 from repohive_db.secrets import decrypt_secret
 from repohive_github import InstallationTokens, RepoAccess
 from repohive_llm import LLMRouter, ProviderKeyVault
 from repohive_observability import configure_logging, configure_telemetry, correlation
 from repohive_sandbox import DockerSandboxDriver, E2BSandboxDriver, EcsFargateSandboxDriver
+from sqlalchemy import select
 from temporalio import activity
 from temporalio.client import Client
 from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput, Interceptor, Worker
@@ -67,6 +69,61 @@ def runner_factory(settings):
     return lambda: DockerSandboxDriver(
         images=settings.sandbox_images, registry_proxies=settings.registry_proxies
     )
+
+
+def build_runner_from_config(settings, cfg: SandboxRunnerConfig, secrets: dict[str, str]):
+    conf = dict(cfg.config_json or {})
+    if cfg.driver == "ecs":
+        cluster = str(conf.get("cluster") or settings.ecs_cluster)
+        subnets = [str(x) for x in (conf.get("subnets") or settings.ecs_subnets)]
+        task_def = str(conf.get("task_definition") or "")
+        images = (
+            {k: task_def for k in settings.sandbox_images}
+            if task_def
+            else dict(settings.sandbox_images)
+        )
+        sg = str(conf.get("security_group") or settings.ecs_security_group)
+        return EcsFargateSandboxDriver(cluster, images, subnets, {frozenset(): sg})
+    if cfg.driver == "e2b":
+        template = str(conf.get("template") or "")
+        templates = (
+            {k: template for k in settings.sandbox_images}
+            if template
+            else dict(settings.sandbox_images)
+        )
+        return E2BSandboxDriver(templates, api_key=secrets.get("api_key") or None)
+    default_img = str(conf.get("default_image") or "")
+    images = (
+        {k: default_img for k in settings.sandbox_images}
+        if default_img
+        else dict(settings.sandbox_images)
+    )
+    return DockerSandboxDriver(images=images, registry_proxies=settings.registry_proxies)
+
+
+async def resolve_tenant_runner(db: Database, settings, tenant_id: UUID):
+    default_factory = runner_factory(settings)
+    secret_key = settings.repohive_secret_key.get_secret_value()
+    async with db.tenant_session(tenant_id) as s:
+        cfg = await s.scalar(
+            select(SandboxRunnerConfig).where(
+                SandboxRunnerConfig.tenant_id == tenant_id,
+                SandboxRunnerConfig.enabled.is_(True),
+            )
+        )
+        if cfg is None:
+            return default_factory()
+        secrets: dict[str, str] = {}
+        if cfg.secret_config_encrypted:
+            raw = decrypt_secret(
+                secret_key, tenant_id, "sandbox_runner_secrets", cfg.secret_config_encrypted
+            )
+            if raw:
+                with suppress(ValueError):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        secrets = {str(k): str(v) for k, v in parsed.items() if v}
+        return build_runner_from_config(settings, cfg, secrets)
 
 
 async def serve(settings: WorkerSettings):
@@ -136,6 +193,8 @@ async def serve(settings: WorkerSettings):
                 router,
                 sandbox_queue=private_queue,
                 self_hosted=settings.self_hosted,
+                runner_for_tenant=partial(resolve_tenant_runner, db, settings),
+                secret_key=secret_key,
             )
             public = Worker(
                 temporal,

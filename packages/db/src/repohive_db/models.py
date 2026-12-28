@@ -401,3 +401,86 @@ class PasswordResetToken(Identity, Base):
     expires_at: Mapped[datetime]
     used_at: Mapped[datetime | None] = mapped_column(default=None)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class AlertChannel(Scoped, Base):
+    __tablename__ = "alert_channels"
+    provider: Mapped[str]
+    name: Mapped[str]
+    webhook_url_encrypted: Mapped[str] = mapped_column(Text)
+    events: Mapped[list] = mapped_column(JsonType, default=list)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    last_status: Mapped[str | None] = mapped_column(default=None)
+    last_error: Mapped[str | None] = mapped_column(Text, default=None)
+    last_sent_at: Mapped[datetime | None] = mapped_column(default=None)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now()
+    )
+    __table_args__ = (
+        Index("ix_alert_channels_tenant_enabled", "tenant_id", "enabled"),
+    )
+
+
+class ScheduledRun(Scoped, Base):
+    __tablename__ = "scheduled_runs"
+    repo_id: Mapped[UUID]
+    agent: Mapped[str]
+    name: Mapped[str]
+    cron_expr: Mapped[str]
+    timezone: Mapped[str] = mapped_column(default="UTC")
+    enabled: Mapped[bool] = mapped_column(default=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(default=None)
+    next_run_at: Mapped[datetime | None] = mapped_column(default=None, index=True)
+    last_run_id: Mapped[UUID | None] = mapped_column(default=None)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now()
+    )
+    __table_args__ = (
+        tenant_fk("repo_id", "repositories"),
+        Index("ix_scheduled_runs_tenant_enabled", "tenant_id", "enabled"),
+    )
+
+
+class SandboxRunnerConfig(Scoped, Base):
+    __tablename__ = "sandbox_runner_configs"
+    driver: Mapped[str] = mapped_column(default="docker")
+    config_json: Mapped[Document] = mapped_column(JsonType, default=dict)
+    secret_config_encrypted: Mapped[str | None] = mapped_column(Text, default=None)
+    enabled: Mapped[bool] = mapped_column(default=False)
+    last_validated_at: Mapped[datetime | None] = mapped_column(default=None)
+    last_validation_status: Mapped[str | None] = mapped_column(default=None)
+    last_validation_error: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now()
+    )
+    __table_args__ = (UniqueConstraint("tenant_id"),)
+
+
+class SsoConfiguration(Scoped, Base):
+    __tablename__ = "sso_configurations"
+    provider_name: Mapped[str] = mapped_column(default="Custom SAML")
+    idp_entity_id: Mapped[str]
+    idp_sso_url: Mapped[str]
+    idp_x509_cert: Mapped[str] = mapped_column(Text)
+    domains: Mapped[list] = mapped_column(JsonType, default=list)
+    enforce_sso: Mapped[bool] = mapped_column(default=False)
+    enabled: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now()
+    )
+    __table_args__ = (UniqueConstraint("tenant_id"),)
+
+
+class ScimToken(Scoped, Base):
+    __tablename__ = "scim_tokens"
+    name: Mapped[str]
+    token_hash: Mapped[str] = mapped_column(unique=True, index=True)
+    token_prefix: Mapped[str]
+    last_used_at: Mapped[datetime | None] = mapped_column(default=None)
+    revoked_at: Mapped[datetime | None] = mapped_column(default=None)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    __table_args__ = (Index("ix_scim_tokens_tenant_created", "tenant_id", "created_at"),)

@@ -54,6 +54,7 @@ from repohive_db import (
     WorkspaceSettings,
     WriteActionReceipt,
 )
+from repohive_db.alerts import send_incident_alert
 from sqlalchemy import desc, func, select
 
 from .mobile_push import send_tenant_push
@@ -1296,6 +1297,16 @@ async def execute_rollback(
         },
     )
     await s.flush()
+    await send_incident_alert(
+        s,
+        s.info["tenant_id"],
+        "rollback_executed",
+        f"Rollback Executed ({strategy})",
+        f"Executed {strategy} on {receipt.repo_full_name} (PR #{pr_num}): {receipt.rollback_reason}",
+        url=rollback_url or f"{request.app.state.settings.dashboard_url.rstrip('/')}/dashboard/rollbacks",
+        secret_key=request.app.state.settings.repohive_secret_key.get_secret_value(),
+        http_client=getattr(request.app.state, "alerts_http", None),
+    )
     return WriteActionReceiptDTO.model_validate(receipt)
 
 

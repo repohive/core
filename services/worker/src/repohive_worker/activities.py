@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from uuid import UUID
 
 from pydantic import TypeAdapter
 from repohive_agents import AGENTS, AgentLoopOrchestrator, ApprovedTask
@@ -24,6 +25,7 @@ from repohive_db import (
     WriteActionReceipt,
     tenant_has_byok,
 )
+from repohive_db.alerts import send_incident_alert
 from repohive_github import GitHubBaseReader, GitHubWriteGate, RepoAccess
 from repohive_llm import LLMRouter, Usage
 from repohive_policy import BaseConfiguration, load_configuration
@@ -80,10 +82,14 @@ class AgentActivities:
         *,
         sandbox_queue: str,
         self_hosted: bool = False,
+        runner_for_tenant: Callable[[UUID], Awaitable[SandboxRunner]] | None = None,
+        secret_key: str = "",
     ):
         self.db, self.repo_access = database, repo_access
         self.runner_factory, self.router = runner_factory, router
         self.sandbox_queue, self.self_hosted = sandbox_queue, self_hosted
+        self.runner_for_tenant = runner_for_tenant
+        self.secret_key = secret_key
         self.leases: dict[RunRef, SandboxLease] = {}
 
     async def _access(self, s, run):
@@ -175,7 +181,11 @@ class AgentActivities:
                     "max_seconds": min(config.environment.timeout_seconds, 1800),
                 },
             )
-        runner = self.runner_factory()
+        runner = (
+            await self.runner_for_tenant(ref.tenant_id)
+            if self.runner_for_tenant is not None
+            else self.runner_factory()
+        )
         self.leases[ref] = SandboxLease(runner, config)
         try:
             await runner.start(config.environment)
@@ -287,6 +297,22 @@ class AgentActivities:
                 "verify",
                 {"status": status, "commands": [asdict(r) for r in results]},
             )
+            base_info = await get_step(s, ref, JournalSeq.BASE_POLICY)
+            if (
+                self.secret_key
+                and status != "failed"
+                and base_info is not None
+                and base_info.output
+                and base_info.output.get("require_approval")
+            ):
+                await send_incident_alert(
+                    s,
+                    ref.tenant_id,
+                    "approval_required",
+                    f"Approval Required for {run.agent} Run",
+                    f"Run {run.id} passed verification and is awaiting maintainer approval.",
+                    secret_key=self.secret_key,
+                )
         return status
 
     @activity.defn
@@ -514,3 +540,12 @@ class AgentActivities:
             usage["cost_usd"] = Decimal(usage.get("cost_usd", 0))
             await UsageMeter(s).record(run.id, "final", runs=1, sandbox_seconds=seconds, **usage)
             run.status, run.finished_at = RunStatus(status), now
+            if self.secret_key and status == "FAILED":
+                await send_incident_alert(
+                    s,
+                    ref.tenant_id,
+                    "run_failed",
+                    f"Agent Run Failed ({run.agent})",
+                    f"Run {run.id} for agent '{run.agent}' finished with status FAILED.",
+                    secret_key=self.secret_key,
+                )
