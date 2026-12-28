@@ -44,6 +44,21 @@ Core is the backend of RepoHive. The [`repohive/platform`](https://github.com/re
 
 **Trigger bots** by opening an issue, opening or updating a pull request, adding a mapped label, or posting a slash command as a new comment on an issue or pull request. The setup wizard maps `/triage`, `/fix`, `/review`, `/rebase`, `/bump-deps`, `/plan`, and `/build`, and Core also accepts the `/repohive <command>` form of any mapped short command. The whole comment body must be the command. Only users with write, maintain, or admin permission on the repository can trigger bots.
 
+## Console and API capabilities
+
+Beyond the 7 bots and the Trusted Write Gate, Core backs these console and API features:
+
+- **Rollbacks:** every GitHub write records a receipt. `POST /api/v1/rollbacks/{receipt_id}/execute` supports all three strategies: `close_pr_delete_branch` (close an unmerged bot PR and delete its branch), `revert_merged_pr` (open a revert PR for a merged change; post-merge conflicts fail with 409 without changing the receipt), and `restore_policy` (restore the previous `.agents/policy.json` snapshot).
+- **Live logs and webhook replay:** `GET /api/v1/logs/stream` is a continuous Server-Sent Events stream with keepalive heartbeats, and `POST /api/v1/logs/webhooks/{delivery_id}/replay` re-dispatches a stored GitHub webhook payload through the trigger pipeline.
+- **Team RBAC and invites:** `/api/v1/team/*` lists members, creates copyable `/invite/<token>` links with the owner, maintainer, or viewer role, accepts or revokes invites, and updates roles, with last-owner protection.
+- **Password reset:** `POST /api/v1/auth/forgot-password` and `POST /api/v1/auth/reset-password` issue 30-minute reset tokens and revoke existing sessions after a reset. Reset emails are sent over SMTP when `SMTP_HOST` is configured (see the configuration table).
+- **Slack and Discord incident alerts:** `/api/v1/alerts/channels` manages encrypted incoming webhooks and sends Slack Block Kit or Discord Embed alerts for run failures, approval waits, rollbacks, and kill-switch toggles, with a test delivery endpoint.
+- **Scheduled maintenance runs:** `/api/v1/schedules` manages 5-field cron schedules with IANA timezones, supports manual triggers, and a scheduler in the API dispatches due runs.
+- **Per-tenant custom sandbox runners:** `/api/v1/settings/sandbox-runner` lets a workspace override the server-wide `SANDBOX_DRIVER` with its own Docker, AWS ECS, or E2B configuration (secrets encrypted).
+- **SAML 2.0 SSO and SCIM v2:** `/api/v1/sso/*` serves SP metadata, starts AuthnRequests, and verifies signed ACS responses; `/api/v1/scim/v2/Users` provisions and deprovisions users with SCIM bearer tokens.
+
+Feature availability depends on plan entitlements and, on Self-Hosted, `REPOHIVE_LICENSE_TIER`. See [Plans and Entitlements](https://docs.repohive.stashdev.com/billing-and-entitlements) and the [API reference](https://docs.repohive.stashdev.com/api-reference).
+
 ## Core Architecture
 
 ```
@@ -132,8 +147,13 @@ See [`docs.repohive.stashdev.com/self-hosting`](https://docs.repohive.stashdev.c
 | `STRIPE_API_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICES` | Cloud billing API key, signing secret for `/api/v1/billing/webhook`, and JSON mapping of plan names such as `PRO` and `TEAM` to Stripe price IDs. |
 | `REPOHIVE_SECRET_KEY` | Secret used to sign state and encrypt workspace GitHub App credentials and LLM keys saved in the console. |
 | `PROVIDER_WRAPPING_KEYS`, `PROVIDER_KEY_VERSION` | Base64 32-byte AES-256-GCM wrapping keys for the per-tenant provider key vault. Saving a vault key returns 503 when no wrapping key is configured. |
-| `SANDBOX_DRIVER` | Sandbox driver for the worker: `docker` (default), `ecs`, or `e2b`. |
+| `SANDBOX_DRIVER` | Default sandbox driver for the worker: `docker` (default), `ecs`, or `e2b`. A workspace with a custom sandbox runner configured overrides this default. |
 | `DOCKER_GID` | Host Docker socket group ID added to the worker container (Compose default `988`). |
+| `SMTP_HOST`, `SMTP_PORT` | SMTP server for password-reset emails, for example `smtp.resend.com` on port `587`. When `SMTP_HOST` is empty, no reset email is sent. |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | SMTP login credentials (for Resend, username `resend` and the API key as the password). Leave both empty for an unauthenticated relay. |
+| `SMTP_FROM` | Sender address for password-reset emails. Defaults to `no-reply@repohive.stashdev.com`. |
+| `SMTP_USE_TLS` | `true` (default) upgrades the SMTP connection with STARTTLS. |
+| `REPOHIVE_LICENSE_TIER` | Self-Hosted license tier: `community` (default) unlocks every generally available feature; `enterprise` also unlocks beta features such as scheduled runs and custom sandbox runners. |
 
 ### One-click Cloud GitHub App installation
 
