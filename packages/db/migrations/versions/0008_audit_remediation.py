@@ -109,7 +109,7 @@ def upgrade() -> None:
     )
     op.execute(
         "INSERT INTO github_installation_routes (installation_id, tenant_id) "
-        "SELECT installation_id, tenant_id FROM github_installations ON CONFLICT DO NOTHING"
+        "SELECT github_id, tenant_id FROM github_installations ON CONFLICT DO NOTHING"
     )
 
     if op.get_bind().dialect.name == "postgresql":

@@ -490,3 +490,16 @@ async def test_rh10_rh11_rh13_rate_limit_sse_floor_and_security_headers(tmp_path
                 statuses.append((r.status_code, r.headers.get("retry-after")))
             assert statuses[-1][0] == 429
             assert statuses[-1][1] is not None
+
+
+# RH-12: 0008 backfill must read github_installations.github_id (the GitHub installation id).
+# github_installations has no installation_id column; selecting it aborts the production migration.
+def test_rh12_installation_route_backfill_uses_github_id():
+    from pathlib import Path
+
+    migration = (
+        Path(__file__).resolve().parents[1]
+        / "packages/db/migrations/versions/0008_audit_remediation.py"
+    ).read_text()
+    assert "SELECT github_id, tenant_id FROM github_installations" in migration
+    assert "SELECT installation_id, tenant_id FROM github_installations" not in migration
