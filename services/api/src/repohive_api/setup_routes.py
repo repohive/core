@@ -44,7 +44,7 @@ from .repo_activation import (
     require_repo_manager,
     require_repo_manager_user,
 )
-from .runtime import Session, lookup, resolve_user_session, scoped, workspace_access
+from .runtime import Session, lookup, require_maintainer, require_owner, resolve_user_session, scoped, workspace_access
 from .security import (
     SESSION_COOKIE_NAME,
     decrypt_secret,
@@ -296,7 +296,7 @@ class GitHubManifestResponse(Contract):
     manifest_json: str
 
 
-@router.post("/setup/github-manifest", response_model=GitHubManifestResponse)
+@router.post("/setup/github-manifest", response_model=GitHubManifestResponse, dependencies=[require_owner])
 async def build_github_manifest(request: Request, s: Session, data: GitHubManifestRequest):
     await require_repo_manager(request, s)
     settings = request.app.state.settings
@@ -420,7 +420,7 @@ class GitHubSettingsInput(Contract):
     github_webhook_secret: str | None = None
 
 
-@router.put("/settings/github", response_model=WorkspaceSettingsDTO)
+@router.put("/settings/github", response_model=WorkspaceSettingsDTO, dependencies=[require_owner])
 async def update_github_settings(request: Request, s: Session, data: GitHubSettingsInput):
     await require_repo_manager(request, s)
     await locked_workspace(s)
@@ -456,7 +456,7 @@ class LlmSettingsInput(Contract):
     openrouter_api_key: str | None = None
 
 
-@router.put("/settings/llm", response_model=WorkspaceSettingsDTO)
+@router.put("/settings/llm", response_model=WorkspaceSettingsDTO, dependencies=[require_owner])
 async def update_llm_settings(request: Request, s: Session, data: LlmSettingsInput):
     tid = s.info["tenant_id"]
     ws = await _get_or_create_settings(s, tid)
@@ -486,7 +486,7 @@ class RuntimeSettingsInput(Contract):
     max_concurrency: int = Field(default=4, ge=1, le=64)
 
 
-@router.put("/settings/runtime", response_model=WorkspaceSettingsDTO)
+@router.put("/settings/runtime", response_model=WorkspaceSettingsDTO, dependencies=[require_owner])
 async def update_runtime_settings(request: Request, s: Session, data: RuntimeSettingsInput):
     tid = s.info["tenant_id"]
     ws = await _get_or_create_settings(s, tid)
@@ -511,7 +511,7 @@ class LlmTestResponse(Contract):
     message: str
 
 
-@router.post("/settings/llm/test", response_model=LlmTestResponse)
+@router.post("/settings/llm/test", response_model=LlmTestResponse, dependencies=[require_owner])
 async def test_llm_settings(request: Request, s: Session, data: LlmTestRequest):
     t0 = time.perf_counter()
     tid = s.info["tenant_id"]
@@ -578,7 +578,7 @@ class DeployBotsRequest(Contract):
     dry_run: bool = True
 
 
-@router.post("/repos/{repo_id}/deploy-bots", response_model=DeployBotsResponseDTO)
+@router.post("/repos/{repo_id}/deploy-bots", response_model=DeployBotsResponseDTO, dependencies=[require_maintainer])
 async def deploy_bots(
     request: Request, repo_id: UUID, data: DeployBotsRequest, s: Session
 ):
@@ -777,6 +777,12 @@ class ContactInput(Contract):
 @public.post("/contact", response_model=ContactResponseDTO, status_code=201)
 async def submit_contact(request: Request, data: ContactInput):
     email = data.email.strip().lower()
+    request.app.state.rate_limiter.check(
+        request,
+        scope="public:contact",
+        limit=request.app.state.settings.rate_limit_contact_per_minute,
+        account_key=email,
+    )
     if not EMAIL_RE.match(email):
         raise HTTPException(422, "Enter a valid email address")
 

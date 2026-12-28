@@ -58,6 +58,8 @@ from .runtime import (
     WorkflowUnavailable,
     lookup,
     scoped,
+    require_maintainer,
+    require_owner,
     workspace_access,
 )
 
@@ -103,7 +105,7 @@ async def repos(s: Session):
     return (await s.scalars(scoped(s, Repository).order_by(Repository.full_name))).all()
 
 
-@router.post("/repos", response_model=RepositoryDTO)
+@router.post("/repos", response_model=RepositoryDTO, dependencies=[require_maintainer])
 async def register(data: RepoInput, request: Request, s: Session):
     await require_repo_manager(request, s)
     tenant = await locked_workspace(s)
@@ -134,7 +136,7 @@ class RepositoryDeactivation(Contract):
     enabled: Literal[False]
 
 
-@router.patch("/repos/{repo_id}/activation", response_model=RepositoryDTO)
+@router.patch("/repos/{repo_id}/activation", response_model=RepositoryDTO, dependencies=[require_maintainer])
 async def deactivate_repository(
     repo_id: UUID, data: RepositoryDeactivation, request: Request, s: Session
 ):
@@ -159,7 +161,7 @@ async def policy(repo_id: UUID, s: Session):
     return RepoPolicy.model_validate(row.policy_json) if row else RepoPolicy()
 
 
-@router.put("/repos/{repo_id}/policy", response_model=RepoPolicy)
+@router.put("/repos/{repo_id}/policy", response_model=RepoPolicy, dependencies=[require_maintainer])
 async def save_policy(repo_id: UUID, data: RepoPolicy, s: Session):
     """Save a dashboard snapshot. Run authorization uses the policy committed at the GitHub base SHA."""
     await lookup(s, Repository, repo_id)
@@ -210,7 +212,7 @@ class ManualRun(Contract):
     task_id: UUID | None = None
 
 
-@router.post("/runs", response_model=AgentRunDTO, status_code=201)
+@router.post("/runs", response_model=AgentRunDTO, status_code=201, dependencies=[require_maintainer])
 async def manual_run(request: Request, data: ManualRun):
     state = request.app.state
     async with state.db.tenant_session(request.state.tenant_id) as s:
@@ -338,7 +340,7 @@ async def plans(s: Session, repo_id: UUID | None = None):
     return (await s.scalars(stmt.order_by(PlanItem.board_id, PlanItem.position))).all()
 
 
-@router.post("/plans", response_model=PlanItemView, status_code=201)
+@router.post("/plans", response_model=PlanItemView, status_code=201, dependencies=[require_maintainer])
 async def create_plan(data: PlanCreate, s: Session):
     await lookup(s, Repository, data.repo_id)
     tid = s.info["tenant_id"]
@@ -360,7 +362,7 @@ async def create_plan(data: PlanCreate, s: Session):
     return item
 
 
-@router.patch("/plans/{plan_id}", response_model=PlanItemView)
+@router.patch("/plans/{plan_id}", response_model=PlanItemView, dependencies=[require_maintainer])
 async def patch_plan(plan_id: UUID, data: PlanPatch, s: Session):
     item = await lookup(s, PlanItem, plan_id)
     await s.scalar(scoped(s, PlanBoard).where(PlanBoard.id == item.board_id).with_for_update())
@@ -373,7 +375,7 @@ async def patch_plan(plan_id: UUID, data: PlanPatch, s: Session):
     return item
 
 
-@router.delete("/plans/{plan_id}", status_code=204, response_class=Response)
+@router.delete("/plans/{plan_id}", status_code=204, response_class=Response, dependencies=[require_maintainer])
 async def delete_plan_item(plan_id: UUID, s: Session):
     item = await lookup(s, PlanItem, plan_id)
     await s.scalar(scoped(s, PlanBoard).where(PlanBoard.id == item.board_id).with_for_update())
@@ -419,7 +421,7 @@ def billing_service(request):
     return request.app.state.billing
 
 
-@router.post("/billing/checkout", response_model=BillingCheckout)
+@router.post("/billing/checkout", response_model=BillingCheckout, dependencies=[require_owner])
 async def checkout(request: Request, data: CheckoutInput):
     try:
         return await billing_service(request).checkout(
@@ -431,7 +433,7 @@ async def checkout(request: Request, data: CheckoutInput):
         raise HTTPException(422, str(exc)) from exc
 
 
-@router.post("/billing/portal", response_model=BillingCheckout)
+@router.post("/billing/portal", response_model=BillingCheckout, dependencies=[require_owner])
 async def portal(request: Request):
     settings = request.app.state.settings
     try:
@@ -468,7 +470,7 @@ class ApprovalInput(Contract):
     github_user_token: SecretStr
 
 
-@router.post("/runs/{run_id}/approve", status_code=204, response_class=Response)
+@router.post("/runs/{run_id}/approve", status_code=204, response_class=Response, dependencies=[require_maintainer])
 async def approve_run(run_id: UUID, data: ApprovalInput, request: Request, s: Session):
     run = await lookup(s, AgentRun, run_id)
     checkpoints = {
@@ -511,7 +513,7 @@ class ProviderInput(Contract):
     key: SecretStr = Field(min_length=1)
 
 
-@router.put("/billing/provider-key", status_code=204, response_class=Response)
+@router.put("/billing/provider-key", status_code=204, response_class=Response, dependencies=[require_owner])
 async def put_provider_key(data: ProviderInput, request: Request, s: Session):
     from repohive_llm import ProviderKeyVault
 
@@ -531,7 +533,7 @@ async def put_provider_key(data: ProviderInput, request: Request, s: Session):
     return Response(status_code=204)
 
 
-@router.delete("/billing/provider-key", status_code=204, response_class=Response)
+@router.delete("/billing/provider-key", status_code=204, response_class=Response, dependencies=[require_owner])
 async def disable_byok(s: Session):
     await s.execute(delete(ProviderKey).where(ProviderKey.tenant_id == s.info["tenant_id"]))
     return Response(status_code=204)

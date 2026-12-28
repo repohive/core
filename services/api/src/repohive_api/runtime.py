@@ -11,7 +11,15 @@ from fastapi import Depends, HTTPException, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from repohive_billing import StripeBillingService
 from repohive_contracts.workflow import RunRef
-from repohive_db import Database, GithubInstallation, Repository, Tenant, User, UserSession
+from repohive_db import (
+    Database,
+    GithubInstallation,
+    Repository,
+    Tenant,
+    TenantMembership,
+    User,
+    UserSession,
+)
 from repohive_github import RepoAccess
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -129,9 +137,18 @@ async def resolve_user_session(request: Request, raw_token: str) -> bool:
             exp = exp.replace(tzinfo=UTC)
         if exp <= now:
             return False
+        membership = await s.scalar(
+            select(TenantMembership).where(
+                TenantMembership.tenant_id == tid,
+                TenantMembership.user_id == row.user_id,
+            )
+        )
+        if membership is None:
+            return False
         request.state.tenant_id = row.tenant_id
         request.state.user_id = row.user_id
         request.state.session_id = row.id
+        request.state.role = membership.role
         return True
 
 
@@ -183,13 +200,17 @@ async def tenant_ids(db: Database, default_tenant_id: UUID) -> set[UUID]:
 
 
 def is_superadmin(user: User | None, settings: ApiSettings) -> bool:
-    return user is not None and (
-        user.email.strip().lower() in settings.admin_emails
-        or (
-            user.github_login is not None
-            and user.github_login.strip().lower() in settings.admin_logins
-        )
+    if user is None:
+        return False
+    email_match = (
+        user.email_verified_at is not None
+        and user.email.strip().lower() in settings.admin_emails
     )
+    login_match = (
+        user.github_login is not None
+        and user.github_login.strip().lower() in settings.admin_logins
+    )
+    return email_match or login_match
 
 
 async def require_superadmin(request: Request, _: Annotated[None, Depends(authenticate)]) -> None:
@@ -207,6 +228,44 @@ async def workspace_access(request: Request, _: Annotated[None, Depends(authenti
         async with request.app.state.db.tenant_session(tid) as s:
             if await s.scalar(select(Tenant.suspended_at).where(Tenant.id == tid)):
                 raise HTTPException(403, "Workspace suspended")
+
+
+def require_role(*allowed_roles: str):
+    """FastAPI dependency enforcing Workspace TenantMembership.role on mutating routes."""
+    normalized = set(allowed_roles)
+    if "maintainer" in normalized:
+        normalized.add("member")
+
+    async def _check_role(
+        request: Request, _: Annotated[None, Depends(workspace_access)]
+    ) -> None:
+        uid = getattr(request.state, "user_id", None)
+        if uid is None:
+            # Machine bearer token or dev_auth mode
+            return
+        role = getattr(request.state, "role", None)
+        if role is None:
+            tid = request.state.tenant_id
+            async with request.app.state.db.tenant_session(tid) as s:
+                membership = await s.scalar(
+                    select(TenantMembership).where(
+                        TenantMembership.tenant_id == tid,
+                        TenantMembership.user_id == uid,
+                    )
+                )
+                role = membership.role if membership else None
+                request.state.role = role
+        if role not in normalized:
+            raise HTTPException(
+                403,
+                "Insufficient workspace role for this action",
+            )
+
+    return Depends(_check_role)
+
+
+require_owner = require_role("owner")
+require_maintainer = require_role("owner", "maintainer")
 
 
 async def session(request: Request) -> AsyncIterator[AsyncSession]:

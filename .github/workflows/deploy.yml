@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   deploy:
     name: Deploy core (api + worker) via OCI Run Command
@@ -25,7 +28,7 @@ jobs:
       - name: Install OCI CLI
         if: steps.check.outputs.configured == 'true'
         run: |
-          python3 -m pip install --quiet oci-cli
+          python3 -m pip install --quiet oci-cli==3.50.3
 
       - name: Configure OCI credentials
         if: steps.check.outputs.configured == 'true'
@@ -66,7 +69,7 @@ jobs:
             "content": {
               "source": {
                 "sourceType": "TEXT",
-                "text": "set -euo pipefail\ncd /opt/repohive/core\ngit fetch origin main\ngit reset --hard origin/main\nDOCKER=docker; docker info >/dev/null 2>&1 || DOCKER='sudo docker'\nexport DOCKER_GID=$(stat -c %g /var/run/docker.sock)\nFILES='-f docker-compose.prod.yml'; [ -f docker-compose.override.yml ] && FILES=\"$FILES -f docker-compose.override.yml\"\n$DOCKER build -f infra/docker/Dockerfile.sandbox -t repohive/sandbox:latest .\n$DOCKER compose $FILES up -d --build api worker\n$DOCKER compose $FILES run --rm --no-deps api alembic -c packages/db/alembic.ini upgrade head\n"
+                "text": "set -euo pipefail\ncd /opt/repohive/core\ngit fetch origin main\ngit reset --hard origin/main\nDOCKER=docker; docker info >/dev/null 2>&1 || DOCKER='sudo docker'\nexport DOCKER_GID=$(stat -c %g /var/run/docker.sock)\nFILES='-f docker-compose.prod.yml'; [ -f docker-compose.override.yml ] && FILES=\"$FILES -f docker-compose.override.yml\"\n$DOCKER build -f infra/docker/Dockerfile.sandbox -t repohive/sandbox:latest .\n$DOCKER compose $FILES up -d --build docker-socket-proxy api worker\nPG_USER=$(grep -E '^POSTGRES_USER=' .env 2>/dev/null | cut -d= -f2- || true); PG_USER=${PG_USER:-repohive}\nPG_PASS=$(grep -E '^POSTGRES_PASSWORD=' .env | cut -d= -f2-)\nPG_DB=$(grep -E '^POSTGRES_DB=' .env 2>/dev/null | cut -d= -f2- || true); PG_DB=${PG_DB:-repohive}\n$DOCKER compose $FILES run --rm --no-deps -e "MIGRATION_DATABASE_URL=postgresql+asyncpg://${PG_USER}:${PG_PASS}@postgres:5432/${PG_DB}" api alembic -c packages/db/alembic.ini upgrade head\n"
               },
               "output": {
                 "outputType": "TEXT"

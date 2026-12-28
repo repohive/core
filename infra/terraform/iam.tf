@@ -23,8 +23,22 @@ data "aws_iam_policy_document" "control_plane_secrets" {
     ]
   }
   statement {
-    actions   = ["ecs:RunTask", "ecs:StopTask", "ecs:DescribeTasks"]
-    resources = ["*"]
+    actions   = ["ecs:RunTask"]
+    resources = [aws_ecs_task_definition.sandbox.arn]
+    condition {
+      test     = "ArnEquals"
+      variable = "ecs:cluster"
+      values   = [aws_ecs_cluster.main.arn]
+    }
+  }
+  statement {
+    actions   = ["ecs:StopTask", "ecs:DescribeTasks"]
+    resources = ["arn:aws:ecs:*:*:task/${aws_ecs_cluster.main.name}/*"]
+    condition {
+      test     = "ArnEquals"
+      variable = "ecs:cluster"
+      values   = [aws_ecs_cluster.main.arn]
+    }
   }
 }
 

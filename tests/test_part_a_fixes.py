@@ -30,6 +30,7 @@ def _make_app(tmp_path, *, seed: bool = True, starter: MemoryStarter | None = No
             api_public_url="https://api.repohive.test",
             self_hosted=False,
             repohive_env="development",
+            enable_dev_endpoints=True,
             seed_demo_data=seed,
             github_webhook_secret="whsec_test_secret",
         ),
@@ -377,7 +378,7 @@ async def test_webhook_replay_real_dispatch_and_sse_streaming(tmp_path):
         assert r_fail.json()["replay_error"]
 
         # Continuous SSE streaming: poll 2 times with short interval and verify event stream format
-        sse = await client.get("/api/v1/logs/stream?max_polls=2&poll_interval=0.05")
+        sse = await client.get("/api/v1/logs/stream?max_polls=2&poll_interval=1.0")
         assert sse.status_code == 200
         assert "text/event-stream" in sse.headers["content-type"]
         assert "event: log" in sse.text

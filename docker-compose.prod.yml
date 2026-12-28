@@ -26,6 +26,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-repohive}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./infra/docker/init-app-role.sh:/docker-entrypoint-initdb.d/01-init-app-role.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-repohive} -d ${POSTGRES_DB:-repohive}"]
       interval: 10s
@@ -60,7 +61,7 @@ services:
         required: true
     environment:
       <<: *github-and-cookie-env
-      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://repohive:${POSTGRES_PASSWORD}@postgres:5432/repohive}
+      DATABASE_URL: ${APP_DATABASE_URL:-${DATABASE_URL:-postgresql+asyncpg://repohive:${POSTGRES_PASSWORD}@postgres:5432/repohive}}
       TEMPORAL_HOST: ${TEMPORAL_HOST:-temporal:7233}
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-repohive}
@@ -69,6 +70,32 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-["https://repohive.stashdev.com","https://platform.repohive.stashdev.com","https://admin.repohive.stashdev.com","https://docs.repohive.stashdev.com"]}
     ports:
       - "127.0.0.1:8000:8000"
+
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.2
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+      IMAGES: 1
+      NETWORKS: 1
+      POST: 1
+      EXEC: 1
+      AUTH: 0
+      BUILD: 0
+      COMMIT: 0
+      CONFIGS: 0
+      DISTRIBUTION: 0
+      NODES: 0
+      PLUGINS: 0
+      SECRETS: 0
+      SERVICES: 0
+      SESSION: 0
+      SWARM: 0
+      SYSTEM: 0
+      TASKS: 0
+      VOLUMES: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
 
   worker:
     build:
@@ -80,21 +107,19 @@ services:
         condition: service_healthy
       temporal:
         condition: service_started
+      docker-socket-proxy:
+        condition: service_started
     env_file:
       - path: .env
         required: true
     environment:
       <<: *github-and-cookie-env
-      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://repohive:${POSTGRES_PASSWORD}@postgres:5432/repohive}
+      DATABASE_URL: ${APP_DATABASE_URL:-${DATABASE_URL:-postgresql+asyncpg://repohive:${POSTGRES_PASSWORD}@postgres:5432/repohive}}
       TEMPORAL_HOST: ${TEMPORAL_HOST:-temporal:7233}
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
       TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-repohive}
       SANDBOX_DRIVER: ${SANDBOX_DRIVER:-docker}
-    group_add:
-      # Host docker group gid so the non-root worker can use the mounted socket.
-      - "${DOCKER_GID:-988}"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      DOCKER_HOST: ${DOCKER_HOST:-tcp://docker-socket-proxy:2375}
 
   site:
     build:

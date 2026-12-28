@@ -5,6 +5,7 @@ import hashlib
 import re
 import secrets
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 import zlib
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -23,14 +24,17 @@ from pydantic import Field
 from repohive_billing import FeatureKey, resolve_all_entitlements
 from repohive_contracts.core import Contract
 from repohive_db import (
+    SamlConsumedAssertion,
     ScimToken,
     SsoConfiguration,
+    SsoDomainRoute,
     Tenant,
     TenantMembership,
+    TenantSlugRoute,
     User,
     UserSession,
 )
-from sqlalchemy import desc, select
+from sqlalchemy import delete, desc, select
 
 from .auth import _set_session_cookie
 from .control_plane import record_audit_log, require_feature
@@ -228,6 +232,28 @@ async def put_sso_config(data: UpdateSsoConfigInput, request: Request, s: Sessio
         cfg.enforce_sso = data.enforce_sso
         cfg.enabled = data.enabled
 
+    # Enforce cross-tenant SSO domain uniqueness and sync global O(1) routing table (RH-05, RH-12)
+    async with request.app.state.db.raw_session() as raw:
+        for domain in domains:
+            existing_route = await raw.get(SsoDomainRoute, domain)
+            if existing_route is not None and existing_route.tenant_id != tid:
+                raise HTTPException(
+                    409,
+                    f"SSO domain {domain!r} is already claimed by another workspace",
+                )
+        await raw.execute(delete(SsoDomainRoute).where(SsoDomainRoute.tenant_id == tid))
+        for domain in domains:
+            raw.add(
+                SsoDomainRoute(
+                    domain=domain,
+                    tenant_id=tid,
+                    enabled=data.enabled,
+                    enforce_sso=data.enforce_sso,
+                    verified=True,
+                )
+            )
+        await raw.flush()
+
     await s.flush()
     await s.refresh(cfg)
     await record_audit_log(
@@ -273,7 +299,7 @@ async def list_scim_tokens(s: Session):
 async def create_scim_token(data: CreateScimTokenInput, request: Request, s: Session):
     tid = s.info["tenant_id"]
     uid, email = await _require_owner(request, s)
-    raw_token = f"rh_scim_{secrets.token_urlsafe(32)}"
+    raw_token = f"rh_scim_{tid.hex}_{secrets.token_urlsafe(24)}"
     token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
     prefix = raw_token[:14]
 
@@ -331,8 +357,18 @@ async def revoke_scim_token(token_id: UUID, request: Request, s: Session):
 
 
 async def _find_tenant_by_slug(request: Request, slug: str) -> Tenant | None:
-    async with request.app.state.db.sessions() as s:
-        return await s.scalar(select(Tenant).where(Tenant.slug == slug))
+    db = request.app.state.db
+    async with db.raw_session() as raw:
+        route = await raw.get(TenantSlugRoute, slug)
+        tid = route.tenant_id if route is not None else None
+        if tid is None:
+            # Fallback for rows created directly in tests without TenantSlugRoute
+            t = await raw.scalar(select(Tenant).where(Tenant.slug == slug))
+            if t is not None:
+                return t
+            return None
+    async with db.tenant_session(tid) as s:
+        return await s.get(Tenant, tid)
 
 
 async def _has_sso_entitlement(request: Request, s: Session, tenant: Tenant) -> bool:
@@ -346,13 +382,13 @@ async def _has_sso_entitlement(request: Request, s: Session, tenant: Tenant) -> 
 def _build_sp_metadata_xml(entity_id: str, acs_url: str) -> str:
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
-        f'<md:EntityDescriptor xmlns:md="{MD_NS}" entityID="{entity_id}">'
+        f'<md:EntityDescriptor xmlns:md={xml_quoteattr(MD_NS)} entityID={xml_quoteattr(entity_id)}>'
         '<md:SPSSODescriptor AuthnRequestsSigned="false" WantAssertionsSigned="true" '
-        f'protocolSupportEnumeration="{SAMLP_NS}">'
+        f'protocolSupportEnumeration={xml_quoteattr(SAMLP_NS)}>'
         "<md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</md:NameIDFormat>"
         '<md:AssertionConsumerService '
         'Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" '
-        f'Location="{acs_url}" index="1" isDefault="true"/>'
+        f'Location={xml_quoteattr(acs_url)} index="1" isDefault="true"/>'
         "</md:SPSSODescriptor>"
         "</md:EntityDescriptor>"
     )
@@ -364,11 +400,11 @@ def _build_authn_request_redirect(
     req_id = f"_rh_{uuid4().hex}"
     issue_instant = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     xml = (
-        f'<samlp:AuthnRequest xmlns:samlp="{SAMLP_NS}" xmlns:saml="{SAML_NS}" '
-        f'ID="{req_id}" Version="2.0" IssueInstant="{issue_instant}" '
-        f'Destination="{idp_sso_url}" AssertionConsumerServiceURL="{acs_url}" '
+        f'<samlp:AuthnRequest xmlns:samlp={xml_quoteattr(SAMLP_NS)} xmlns:saml={xml_quoteattr(SAML_NS)} '
+        f'ID={xml_quoteattr(req_id)} Version="2.0" IssueInstant={xml_quoteattr(issue_instant)} '
+        f'Destination={xml_quoteattr(idp_sso_url)} AssertionConsumerServiceURL={xml_quoteattr(acs_url)} '
         'ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST">'
-        f"<saml:Issuer>{sp_entity_id}</saml:Issuer>"
+        f"<saml:Issuer>{xml_escape(sp_entity_id)}</saml:Issuer>"
         "</samlp:AuthnRequest>"
     )
     compressor = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15)
@@ -423,18 +459,25 @@ async def start_saml_sso(
                 if cfg and cfg.enabled and await _has_sso_entitlement(request, s, tenant):
                     matched_tenant, matched_cfg = tenant, cfg
     elif target_domain:
-        for tid in await tenant_ids(
-            request.app.state.db, request.app.state.settings.default_tenant_id
-        ):
-            async with request.app.state.db.tenant_session(tid) as s:
-                cfg = await s.scalar(
-                    scoped(s, SsoConfiguration).where(SsoConfiguration.enabled.is_(True))
+        async with request.app.state.db.raw_session() as raw:
+            route = await raw.scalar(
+                select(SsoDomainRoute).where(
+                    SsoDomainRoute.domain == target_domain,
+                    SsoDomainRoute.enabled.is_(True),
+                    SsoDomainRoute.verified.is_(True),
                 )
-                if cfg and target_domain in [d.lower() for d in (cfg.domains or [])]:
-                    tenant = await s.get(Tenant, tid)
-                    if tenant and await _has_sso_entitlement(request, s, tenant):
-                        matched_tenant, matched_cfg = tenant, cfg
-                        break
+            )
+        if route is not None:
+            async with request.app.state.db.tenant_session(route.tenant_id) as s:
+                cfg = await s.scalar(scoped(s, SsoConfiguration))
+                tenant = await s.get(Tenant, route.tenant_id)
+                if (
+                    cfg
+                    and cfg.enabled
+                    and tenant
+                    and await _has_sso_entitlement(request, s, tenant)
+                ):
+                    matched_tenant, matched_cfg = tenant, cfg
 
     if matched_tenant is None or matched_cfg is None:
         raise HTTPException(404, "No enabled SAML SSO configuration found for that workspace or domain")
@@ -517,11 +560,17 @@ def _verify_xml_signature(root: ET.Element, assertion: ET.Element, expected_cert
         if child.tag == f"{{{DS_NS}}}Signature":
             target_copy.remove(child)
 
-    digest_alg = (digest_method_el.attrib.get("Algorithm", "") if digest_method_el is not None else "")
+    digest_alg = (digest_method_el.attrib.get("Algorithm", "") if digest_method_el is not None else "").lower()
     if digest_alg.endswith("sha1"):
-        computed_digest = hashlib.sha1(_c14n(target_copy)).digest()
-    else:
+        raise HTTPException(401, "SHA-1 SAML digest algorithm is rejected; require SHA-256 or stronger")
+    if digest_alg.endswith("sha384"):
+        computed_digest = hashlib.sha384(_c14n(target_copy)).digest()
+    elif digest_alg.endswith("sha512"):
+        computed_digest = hashlib.sha512(_c14n(target_copy)).digest()
+    elif not digest_alg or digest_alg.endswith("sha256"):
         computed_digest = hashlib.sha256(_c14n(target_copy)).digest()
+    else:
+        raise HTTPException(401, f"Unsupported SAML digest algorithm: {digest_alg}")
 
     try:
         expected_digest = base64.b64decode(re.sub(r"\s+", "", digest_val_el.text))
@@ -533,8 +582,17 @@ def _verify_xml_signature(root: ET.Element, assertion: ET.Element, expected_cert
 
     # Verify cryptographic signature over canonicalized SignedInfo
     sig_method_el = signed_info.find(f"{{{DS_NS}}}SignatureMethod")
-    sig_alg = sig_method_el.attrib.get("Algorithm", "") if sig_method_el is not None else ""
-    hash_alg = hashes.SHA1() if sig_alg.endswith("sha1") else hashes.SHA256()
+    sig_alg = (sig_method_el.attrib.get("Algorithm", "") if sig_method_el is not None else "").lower()
+    if sig_alg.endswith("sha1"):
+        raise HTTPException(401, "SHA-1 SAML signature algorithm is rejected; require SHA-256 or stronger")
+    if sig_alg.endswith("sha384"):
+        hash_alg = hashes.SHA384()
+    elif sig_alg.endswith("sha512"):
+        hash_alg = hashes.SHA512()
+    elif not sig_alg or sig_alg.endswith("sha256"):
+        hash_alg = hashes.SHA256()
+    else:
+        raise HTTPException(401, f"Unsupported SAML signature algorithm: {sig_alg}")
 
     try:
         sig_bytes = base64.b64decode(re.sub(r"\s+", "", sig_val_el.text))
@@ -570,8 +628,11 @@ def validate_saml_response(
     idp_x509_cert: str,
     sp_entity_id: str,
     allowed_domains: list[str],
+    acs_url: str | None = None,
+    expected_in_response_to: str | None = None,
     now: datetime | None = None,
-) -> tuple[str, str]:
+    return_metadata: bool = False,
+) -> tuple[str, str] | tuple[str, str, str, datetime]:
     """Validate SAMLResponse XML and return (email, display_name)."""
     try:
         raw_xml = base64.b64decode(saml_response_b64.strip()).decode("utf-8")
@@ -604,24 +665,49 @@ def validate_saml_response(
     if issuer != idp_entity_id.strip():
         raise HTTPException(401, "SAML Issuer does not match configured IdP Entity ID")
 
-    # Verify Conditions (timestamps + Audience)
+    # Verify Destination and InResponseTo (RH-05)
+    destination = (root.attrib.get("Destination") or "").strip()
+    if destination and acs_url and destination != acs_url:
+        raise HTTPException(401, "SAML Response Destination does not match ACS URL")
+    if expected_in_response_to:
+        resp_irt = (root.attrib.get("InResponseTo") or "").strip()
+        if resp_irt != expected_in_response_to:
+            raise HTTPException(401, "SAML InResponseTo does not match expected request ID")
+
+    # Verify SubjectConfirmationData/@Recipient and @InResponseTo if present
+    sub_conf = assertion.find(
+        f"{{{SAML_NS}}}Subject/{{{SAML_NS}}}SubjectConfirmation/{{{SAML_NS}}}SubjectConfirmationData"
+    )
+    if sub_conf is not None:
+        recipient = (sub_conf.attrib.get("Recipient") or "").strip()
+        if recipient and acs_url and recipient != acs_url:
+            raise HTTPException(401, "SAML SubjectConfirmationData Recipient does not match ACS URL")
+        sc_irt = (sub_conf.attrib.get("InResponseTo") or "").strip()
+        if expected_in_response_to and sc_irt and sc_irt != expected_in_response_to:
+            raise HTTPException(401, "SAML SubjectConfirmationData InResponseTo mismatch")
+
+    # Verify mandatory Conditions (NotOnOrAfter + AudienceRestriction) (RH-05)
     current = now or datetime.now(UTC)
     skew = timedelta(seconds=CLOCK_SKEW_SECONDS)
     conditions = assertion.find(f"{{{SAML_NS}}}Conditions")
-    if conditions is not None:
-        not_before = conditions.attrib.get("NotBefore")
-        not_on_or_after = conditions.attrib.get("NotOnOrAfter")
-        if not_before and current + skew < _parse_iso_dt(not_before):
-            raise HTTPException(401, "SAML assertion is not yet valid (NotBefore)")
-        if not_on_or_after and current - skew >= _parse_iso_dt(not_on_or_after):
-            raise HTTPException(401, "SAML assertion has expired (NotOnOrAfter)")
-        audiences = [
-            (a.text or "").strip()
-            for a in conditions.findall(f"{{{SAML_NS}}}AudienceRestriction/{{{SAML_NS}}}Audience")
-            if (a.text or "").strip()
-        ]
-        if audiences and sp_entity_id not in audiences:
-            raise HTTPException(401, "SAML Audience does not match Service Provider Entity ID")
+    if conditions is None:
+        raise HTTPException(401, "SAML assertion is missing required Conditions element")
+    not_before = conditions.attrib.get("NotBefore")
+    not_on_or_after = conditions.attrib.get("NotOnOrAfter")
+    if not not_on_or_after:
+        raise HTTPException(401, "SAML assertion Conditions missing required NotOnOrAfter")
+    not_on_or_after_dt = _parse_iso_dt(not_on_or_after)
+    if not_before and current + skew < _parse_iso_dt(not_before):
+        raise HTTPException(401, "SAML assertion is not yet valid (NotBefore)")
+    if current - skew >= not_on_or_after_dt:
+        raise HTTPException(401, "SAML assertion has expired (NotOnOrAfter)")
+    audiences = [
+        (a.text or "").strip()
+        for a in conditions.findall(f"{{{SAML_NS}}}AudienceRestriction/{{{SAML_NS}}}Audience")
+        if (a.text or "").strip()
+    ]
+    if not audiences or sp_entity_id not in audiences:
+        raise HTTPException(401, "SAML Audience does not match Service Provider Entity ID")
 
     # Verify XML signature against configured IdP X.509 cert
     _, expected_cert = _normalize_pem_cert(idp_x509_cert)
@@ -653,7 +739,13 @@ def validate_saml_response(
         if domain not in [d.lower() for d in allowed_domains]:
             raise HTTPException(403, f"Email domain {domain!r} is not allowed for this SSO workspace")
 
-    return email, display_name or email.split("@", 1)[0]
+    resolved_name = display_name or email.split("@", 1)[0]
+    if return_metadata:
+        assertion_id = (assertion.attrib.get("ID") or root.attrib.get("ID") or "").strip()
+        if not assertion_id:
+            assertion_id = hashlib.sha256(raw_xml.encode("utf-8")).hexdigest()
+        return email, resolved_name, assertion_id, not_on_or_after_dt
+    return email, resolved_name
 
 
 @public_router.post("/acs/{tenant_slug}")
@@ -669,7 +761,7 @@ async def saml_acs(tenant_slug: str, request: Request):
     if not saml_response.strip():
         raise HTTPException(400, "Missing SAMLResponse form field")
 
-    sp_entity_id, _, _, _ = _sp_urls(request, tenant.slug)
+    sp_entity_id, _, acs_url, _ = _sp_urls(request, tenant.slug)
     async with request.app.state.db.tenant_session(tenant.id) as s:
         cfg = await s.scalar(scoped(s, SsoConfiguration))
         if cfg is None or not cfg.enabled:
@@ -677,17 +769,39 @@ async def saml_acs(tenant_slug: str, request: Request):
         if not await _has_sso_entitlement(request, s, tenant):
             raise HTTPException(403, "Workspace plan does not include SAML SSO")
 
-        email, display_name = validate_saml_response(
+        email, display_name, assertion_id, assertion_exp = validate_saml_response(
             saml_response,
             idp_entity_id=cfg.idp_entity_id,
             idp_x509_cert=cfg.idp_x509_cert,
             sp_entity_id=sp_entity_id,
             allowed_domains=list(cfg.domains or []),
+            acs_url=acs_url,
+            return_metadata=True,
         )
+
+    # SAML Assertion ID replay protection (RH-05)
+    now_utc = datetime.now(UTC)
+    async with request.app.state.db.raw_session() as raw:
+        await raw.execute(
+            delete(SamlConsumedAssertion).where(SamlConsumedAssertion.expires_at <= now_utc)
+        )
+        seen = await raw.get(SamlConsumedAssertion, assertion_id)
+        if seen is not None:
+            raise HTTPException(401, "SAML assertion has already been consumed (replay rejected)")
+        raw.add(
+            SamlConsumedAssertion(
+                assertion_id=assertion_id,
+                tenant_id=tenant.id,
+                expires_at=assertion_exp + timedelta(seconds=CLOCK_SKEW_SECONDS),
+            )
+        )
+        await raw.flush()
+
+    async with request.app.state.db.tenant_session(tenant.id) as s:
 
         user = await s.scalar(select(User).where(User.email == email))
         if user is None:
-            user = User(email=email, name=display_name)
+            user = User(email=email, name=display_name, email_verified_at=now_utc)
             s.add(user)
             await s.flush()
 
@@ -738,24 +852,33 @@ async def _authenticate_scim(request: Request) -> tuple[UUID, ScimToken]:
         raise HTTPException(401, "SCIM Bearer token required")
     token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
-    for tid in await tenant_ids(
-        request.app.state.db, request.app.state.settings.default_tenant_id
-    ):
-        async with request.app.state.db.tenant_session(tid) as s:
-            tok = await s.scalar(
-                scoped(s, ScimToken).where(
-                    ScimToken.token_hash == token_hash,
-                    ScimToken.revoked_at.is_(None),
-                )
+    # O(1) tenant lookup via rh_scim_<tenant_hex>_<secret> prefix (RH-12)
+    tid: UUID | None = None
+    if raw_token.startswith("rh_scim_"):
+        parts = raw_token.split("_", 3)
+        if len(parts) == 4:
+            try:
+                tid = UUID(hex=parts[2])
+            except ValueError:
+                tid = None
+    if tid is None:
+        raise HTTPException(401, "Invalid or revoked SCIM token")
+
+    async with request.app.state.db.tenant_session(tid) as s:
+        tok = await s.scalar(
+            scoped(s, ScimToken).where(
+                ScimToken.token_hash == token_hash,
+                ScimToken.revoked_at.is_(None),
             )
-            if tok is not None:
-                tenant = await s.get(Tenant, tid)
-                if tenant is None or not await _has_sso_entitlement(request, s, tenant):
-                    raise HTTPException(403, "Workspace plan does not include SCIM provisioning")
-                tok.last_used_at = datetime.now(UTC)
-                await s.flush()
-                return tid, tok
-    raise HTTPException(401, "Invalid or revoked SCIM token")
+        )
+        if tok is None:
+            raise HTTPException(401, "Invalid or revoked SCIM token")
+        tenant = await s.get(Tenant, tid)
+        if tenant is None or not await _has_sso_entitlement(request, s, tenant):
+            raise HTTPException(403, "Workspace plan does not include SCIM provisioning")
+        tok.last_used_at = datetime.now(UTC)
+        await s.flush()
+        return tid, tok
 
 
 def _scim_user_resource(user: User, active: bool = True) -> dict[str, Any]:
@@ -896,6 +1019,14 @@ async def scim_patch_user(user_id: UUID, payload: dict[str, Any], request: Reque
                     user.name = val["displayName"].strip()
 
         if not active:
+            await s.execute(
+                delete(UserSession).where(
+                    UserSession.tenant_id == tid,
+                    UserSession.user_id == user.id,
+                )
+            )
+            if user.default_tenant_id == tid:
+                user.default_tenant_id = None
             await s.delete(membership)
             await record_audit_log(
                 s,
@@ -921,6 +1052,14 @@ async def scim_delete_user(user_id: UUID, request: Request):
         if membership is None:
             raise HTTPException(404, "SCIM user not found in workspace")
         user = await s.get(User, user_id)
+        await s.execute(
+            delete(UserSession).where(
+                UserSession.tenant_id == tid,
+                UserSession.user_id == user_id,
+            )
+        )
+        if user is not None and user.default_tenant_id == tid:
+            user.default_tenant_id = None
         await s.delete(membership)
         await record_audit_log(
             s,

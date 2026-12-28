@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ipaddress
+import socket
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -31,6 +33,76 @@ EVENT_COLORS: dict[str, int] = {
     "rollback_executed": 0x2563EB,
     "kill_switch_toggled": 0xDC2626,
 }
+
+SLACK_WEBHOOK_HOSTS: frozenset[str] = frozenset({"hooks.slack.com"})
+DISCORD_WEBHOOK_HOSTS: frozenset[str] = frozenset({"discord.com", "discordapp.com"})
+
+
+def _is_disallowed_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_alert_webhook_url(
+    url: str,
+    provider: str | None = None,
+    *,
+    check_dns: bool = True,
+) -> str:
+    """Strictly validate Slack/Discord webhook URLs and block private/reserved IPs."""
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("Webhook URL must be a valid https:// URL")
+    if parsed.username or parsed.password:
+        raise ValueError("Webhook URL must not include embedded credentials")
+    if parsed.port not in (None, 443):
+        raise ValueError("Webhook URL must use standard HTTPS port 443")
+
+    host = parsed.hostname.lower().rstrip(".")
+    path = parsed.path or ""
+
+    is_slack = host in SLACK_WEBHOOK_HOSTS and path.startswith("/services/") and len(path) > len("/services/")
+    is_discord = (
+        host in DISCORD_WEBHOOK_HOSTS
+        and path.startswith("/api/webhooks/")
+        and len(path) > len("/api/webhooks/")
+    )
+
+    if provider == "slack":
+        if not is_slack:
+            raise ValueError("Slack webhook URL must target https://hooks.slack.com/services/...")
+    elif provider == "discord":
+        if not is_discord:
+            raise ValueError(
+                "Discord webhook URL must target https://discord.com/api/webhooks/..."
+            )
+    elif not (is_slack or is_discord):
+        raise ValueError(
+            "Webhook URL must target hooks.slack.com/services/... or discord.com/api/webhooks/..."
+        )
+
+    if check_dns:
+        try:
+            infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            addr = info[4][0]
+            if _is_disallowed_ip(addr):
+                raise ValueError("Webhook URL resolved to a disallowed private or reserved IP")
+
+    return cleaned
 
 
 def mask_webhook_url(url: str) -> str:
@@ -126,23 +198,35 @@ async def deliver_alert_to_channel(
         )
         if not webhook_url:
             raise ValueError("Webhook URL could not be decrypted")
+        validate_alert_webhook_url(
+            webhook_url, channel.provider, check_dns=(http_client is None)
+        )
         payload = format_alert_payload(channel.provider, event_type, title, summary, url)
         if http_client is not None:
             resp = await http_client.post(webhook_url, json=payload, timeout=10.0)
         else:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
                 resp = await client.post(webhook_url, json=payload)
         channel.last_sent_at = now
         if 200 <= resp.status_code < 300:
             channel.last_status = "ok"
             channel.last_error = None
             return True, None
-        err = f"HTTP {resp.status_code}: {(resp.text or '')[:240]}"
+        if 300 <= resp.status_code < 400:
+            err = f"Webhook redirect blocked (HTTP {resp.status_code})"
+        else:
+            err = f"Webhook returned HTTP {resp.status_code}"
         channel.last_status = "error"
         channel.last_error = err
         return False, err
-    except Exception as exc:
-        err = f"{type(exc).__name__}: {str(exc)[:240]}"
+    except ValueError as exc:
+        err = str(exc)[:200]
+        channel.last_sent_at = now
+        channel.last_status = "error"
+        channel.last_error = err
+        return False, err
+    except Exception:
+        err = "Webhook delivery failed"
         channel.last_sent_at = now
         channel.last_status = "error"
         channel.last_error = err

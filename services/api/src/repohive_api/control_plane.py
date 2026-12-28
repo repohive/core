@@ -61,6 +61,8 @@ from .mobile_push import send_tenant_push
 from .repo_activation import locked_repository, locked_workspace, require_repo_manager
 from .runs import dispatch
 from .runtime import (
+    require_maintainer,
+    require_owner,
     Session,
     WorkflowNotRunning,
     WorkflowUnavailable,
@@ -508,7 +510,7 @@ class BetaToggleInput(Contract):
     enabled: bool = True
 
 
-@router.post("/entitlements/beta/{feature_key}", response_model=ResolvedFeatureDTO)
+@router.post("/entitlements/beta/{feature_key}", response_model=ResolvedFeatureDTO, dependencies=[require_owner])
 async def toggle_beta_feature(
     feature_key: str,
     data: BetaToggleInput,
@@ -573,11 +575,11 @@ class DevPlanSwitchInput(Contract):
     plan: Plan
 
 
-@router.post("/billing/dev-switch-plan", response_model=EntitlementsResponseDTO)
+@router.post("/billing/dev-switch-plan", response_model=EntitlementsResponseDTO, dependencies=[require_owner])
 async def dev_switch_plan(data: DevPlanSwitchInput, request: Request, s: Session):
     settings = request.app.state.settings
-    if settings.repohive_env.lower() == "production":
-        raise HTTPException(403, "Dev plan switching is disabled in production")
+    if not settings.enable_dev_endpoints or settings.repohive_env.lower() == "production":
+        raise HTTPException(403, "Dev plan switching is disabled")
 
     tid = s.info["tenant_id"]
     tenant = await s.get(Tenant, tid)
@@ -601,11 +603,11 @@ async def dev_switch_plan(data: DevPlanSwitchInput, request: Request, s: Session
     return await get_entitlements(request, s)
 
 
-@router.post("/controls/seed-demo")
+@router.post("/controls/seed-demo", dependencies=[require_owner])
 async def seed_demo(request: Request, s: Session):
     settings = request.app.state.settings
-    if settings.repohive_env.lower() == "production":
-        raise HTTPException(403, "Demo seeding disabled in production")
+    if not settings.enable_dev_endpoints or settings.repohive_env.lower() == "production":
+        raise HTTPException(403, "Demo seeding is disabled")
     _, email = await _actor_info(request, s)
     seeded = await seed_dev_workspace_data(s, actor_email=email)
     return {"seeded": seeded}
@@ -777,60 +779,79 @@ async def stream_logs(
     agent: AgentName | None = None,
     once: bool = False,
     max_polls: Annotated[int | None, Query(ge=1, le=1000)] = None,
-    poll_interval: Annotated[float, Query(ge=0.05, le=10.0)] = 1.5,
+    poll_interval: Annotated[float, Query(ge=1.0, le=10.0)] = 1.5,
 ):
     tid: UUID = s.info["tenant_id"]
+    active_streams: dict[UUID, int] = getattr(request.app.state, "active_sse_streams", None)
+    if active_streams is None:
+        active_streams = {}
+        request.app.state.active_sse_streams = active_streams
+    if active_streams.get(tid, 0) >= 5:
+        raise HTTPException(429, "Too many concurrent live log streams for this workspace")
+
     tenant = await s.get(Tenant, tid)
     if tenant is None:
         raise HTTPException(404, "Tenant not found")
     plan = tenant.plan
     initial_entries = await _collect_logs(s, plan=plan, repo_id=repo_id, agent=agent, limit=25)
     db = request.app.state.db
+    active_streams[tid] = active_streams.get(tid, 0) + 1
+    max_stream_seconds = 300.0
 
     async def _gen():
-        seen_ids: set[str] = set()
-        last_ts: datetime | None = None
-        for entry in initial_entries:
-            seen_ids.add(entry.id)
-            if last_ts is None or entry.timestamp > last_ts:
-                last_ts = entry.timestamp
-            yield f"event: log\ndata: {entry.model_dump_json()}\n\n"
-        yield f"event: heartbeat\ndata: {json.dumps({'ts': datetime.now(UTC).isoformat()})}\n\n"
-        if once:
-            return
-
-        polls = 0
-        last_keepalive = time.monotonic()
-        while True:
-            if max_polls is not None and polls >= max_polls:
-                break
-            if await request.is_disconnected():
-                break
-            await asyncio.sleep(poll_interval)
-            if await request.is_disconnected():
-                break
-            polls += 1
-            async with db.tenant_session(tid) as poll_s:
-                latest = await _collect_logs(
-                    poll_s, plan=plan, repo_id=repo_id, agent=agent, limit=25
-                )
-            new_entries = [
-                e
-                for e in latest
-                if e.id not in seen_ids and (last_ts is None or e.timestamp >= last_ts)
-            ]
-            # Emit oldest-first among newly discovered entries
-            for entry in reversed(new_entries):
+        try:
+            seen_ids: set[str] = set()
+            last_ts: datetime | None = None
+            for entry in initial_entries:
                 seen_ids.add(entry.id)
                 if last_ts is None or entry.timestamp > last_ts:
                     last_ts = entry.timestamp
                 yield f"event: log\ndata: {entry.model_dump_json()}\n\n"
-            if len(seen_ids) > 2000:
-                seen_ids = {e.id for e in latest}
-            now_mono = time.monotonic()
-            if now_mono - last_keepalive >= 15.0:
-                last_keepalive = now_mono
-                yield ": keepalive\n\n"
+            yield f"event: heartbeat\ndata: {json.dumps({'ts': datetime.now(UTC).isoformat()})}\n\n"
+            if once:
+                return
+
+            polls = 0
+            started = time.monotonic()
+            last_keepalive = started
+            while True:
+                if max_polls is not None and polls >= max_polls:
+                    break
+                if time.monotonic() - started >= max_stream_seconds:
+                    break
+                if await request.is_disconnected():
+                    break
+                await asyncio.sleep(poll_interval)
+                if await request.is_disconnected():
+                    break
+                polls += 1
+                async with db.tenant_session(tid) as poll_s:
+                    latest = await _collect_logs(
+                        poll_s, plan=plan, repo_id=repo_id, agent=agent, limit=25
+                    )
+                new_entries = [
+                    e
+                    for e in latest
+                    if e.id not in seen_ids and (last_ts is None or e.timestamp >= last_ts)
+                ]
+                # Emit oldest-first among newly discovered entries
+                for entry in reversed(new_entries):
+                    seen_ids.add(entry.id)
+                    if last_ts is None or entry.timestamp > last_ts:
+                        last_ts = entry.timestamp
+                    yield f"event: log\ndata: {entry.model_dump_json()}\n\n"
+                if len(seen_ids) > 2000:
+                    seen_ids = {e.id for e in latest}
+                now_mono = time.monotonic()
+                if now_mono - last_keepalive >= 15.0:
+                    last_keepalive = now_mono
+                    yield ": keepalive\n\n"
+        finally:
+            remaining = active_streams.get(tid, 1) - 1
+            if remaining <= 0:
+                active_streams.pop(tid, None)
+            else:
+                active_streams[tid] = remaining
 
     return StreamingResponse(
         _gen(),
@@ -855,7 +876,7 @@ async def list_webhook_deliveries(
 @router.post(
     "/logs/webhooks/{delivery_id}/replay",
     response_model=WebhookDeliveryDTO,
-    dependencies=[require_feature(FeatureKey.OPS_WEBHOOK_REPLAY)],
+    dependencies=[require_maintainer, require_feature(FeatureKey.OPS_WEBHOOK_REPLAY)],
 )
 async def replay_webhook_delivery(
     delivery_id: str,
@@ -988,7 +1009,7 @@ class PauseRepoInput(Contract):
     reason: str = Field(default="Paused by workspace operator", max_length=240)
 
 
-@router.post("/repos/{repo_id}/pause", response_model=RepositoryDTO)
+@router.post("/repos/{repo_id}/pause", response_model=RepositoryDTO, dependencies=[require_maintainer])
 async def pause_repo(repo_id: UUID, data: PauseRepoInput, request: Request, s: Session):
     await require_repo_manager(request, s)
     await locked_workspace(s)
@@ -1011,7 +1032,7 @@ async def pause_repo(repo_id: UUID, data: PauseRepoInput, request: Request, s: S
     return RepositoryDTO.model_validate(repo)
 
 
-@router.post("/repos/{repo_id}/resume", response_model=RepositoryDTO)
+@router.post("/repos/{repo_id}/resume", response_model=RepositoryDTO, dependencies=[require_maintainer])
 async def resume_repo(repo_id: UUID, request: Request, s: Session):
     await require_repo_manager(request, s)
     await locked_workspace(s)
@@ -1096,6 +1117,7 @@ async def _apply_policy_snapshot_restore(
 @router.post(
     "/repos/{repo_id}/policy/restore/{snapshot_id}",
     response_model=PolicySnapshotDTO,
+    dependencies=[require_maintainer],
 )
 async def restore_policy_snapshot(
     repo_id: UUID,
@@ -1156,7 +1178,7 @@ class KillSwitchInput(Contract):
 @router.post(
     "/controls/kill-switch",
     response_model=KillSwitchStateDTO,
-    dependencies=[require_feature(FeatureKey.OPS_KILL_SWITCH)],
+    dependencies=[require_owner, require_feature(FeatureKey.OPS_KILL_SWITCH)],
 )
 async def set_kill_switch(data: KillSwitchInput, request: Request, s: Session):
     tid = s.info["tenant_id"]
@@ -1249,7 +1271,7 @@ class ExecuteRollbackInput(Contract):
 @router.post(
     "/rollbacks/{receipt_id}/execute",
     response_model=WriteActionReceiptDTO,
-    dependencies=[require_feature(FeatureKey.OPS_ROLLBACK_PR)],
+    dependencies=[require_maintainer, require_feature(FeatureKey.OPS_ROLLBACK_PR)],
 )
 async def execute_rollback(
     receipt_id: UUID,
@@ -1848,6 +1870,7 @@ async def _console_approver(request: Request, s: Session, repo: Repository) -> s
 @router.post(
     "/approvals/{run_id}/decision",
     response_model=ApprovalItemDTO,
+    dependencies=[require_maintainer],
 )
 async def decide_approval(
     run_id: UUID,

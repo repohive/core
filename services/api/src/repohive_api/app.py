@@ -36,6 +36,7 @@ from . import (
 )
 from .runs import dispatch
 from .runtime import ApiDependencies, MemoryStarter, TemporalStarter, scoped, tenant_ids
+from .rate_limit import SlidingWindowRateLimiter
 from .settings import ApiSettings
 
 
@@ -70,8 +71,25 @@ async def recover_dispatches(app):
         await asyncio.sleep(10)
 
 
+DEFAULT_INSECURE_SECRET_KEY = "dev-insecure-repohive-secret-key-change-in-production"
+DEV_SAFE_ENVS = frozenset({"development", "dev", "test", "testing", "local"})
+
+
+def _validate_production_secret(settings: ApiSettings) -> None:
+    env = (settings.repohive_env or "").strip().lower()
+    if env in DEV_SAFE_ENVS:
+        return
+    secret = settings.repohive_secret_key.get_secret_value()
+    if secret == DEFAULT_INSECURE_SECRET_KEY or len(secret) < 32:
+        raise ValueError(
+            "REPOHIVE_SECRET_KEY must be set to a strong secret (>= 32 characters) "
+            "when REPOHIVE_ENV is not a local development/test environment"
+        )
+
+
 def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None = None) -> FastAPI:
     settings = settings or ApiSettings()
+    _validate_production_secret(settings)
     deps = deps or ApiDependencies()
     telemetry = configure_telemetry("repohive-api", settings.otlp_endpoint)
 
@@ -159,6 +177,7 @@ def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None
 
     app = FastAPI(title="RepoHive API", version=version("repohive-api"), lifespan=lifespan)
     app.state.settings = settings
+    app.state.rate_limiter = SlidingWindowRateLimiter()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
@@ -171,6 +190,19 @@ def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None
     async def log_request(request, call_next):
         with correlation(tenant_id=settings.default_tenant_id):
             response = await call_next(request)
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault(
+                "Referrer-Policy", "strict-origin-when-cross-origin"
+            )
+            response.headers.setdefault(
+                "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+            )
+            proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+            if proto == "https":
+                response.headers.setdefault(
+                    "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+                )
             structlog.get_logger().info(
                 "http.request",
                 method=request.method,

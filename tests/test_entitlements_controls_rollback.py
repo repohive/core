@@ -61,6 +61,8 @@ async def _make_app(tmp_path, *, env: str = "development", self_hosted: bool = F
             api_public_url="http://localhost:8000",
             self_hosted=self_hosted,
             repohive_env=env,
+            enable_dev_endpoints=(env != "production"),
+            repohive_secret_key="test-strong-secret-key-for-entitlements-32-chars-min",
             seed_demo_data=True,
         ),
         ApiDependencies(workflow_starter=starter),

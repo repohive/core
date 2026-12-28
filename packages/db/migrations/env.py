@@ -9,7 +9,11 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
-url = os.getenv("DATABASE_URL") or context.config.get_main_option("sqlalchemy.url")
+url = (
+    os.getenv("MIGRATION_DATABASE_URL")
+    or os.getenv("DATABASE_URL")
+    or context.config.get_main_option("sqlalchemy.url")
+)
 
 
 if not url:

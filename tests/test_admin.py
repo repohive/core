@@ -58,6 +58,9 @@ async def admin(platform):
     platform.app.state.settings.admin_emails = [EMAIL]
     async with client(platform) as api:
         await signup(api, EMAIL)
+        async with platform.app.state.db.raw_session() as s:
+            u = await s.scalar(select(User).where(User.email == EMAIL))
+            u.email_verified_at = datetime.now(UTC)
         yield api
 
 
@@ -88,7 +91,11 @@ async def test_superadmin_access(platform):
         assert (await api.get(f"{ADMIN}/overview")).status_code == 401
         settings.admin_emails = [EMAIL]
         auth = await signup(api, EMAIL.upper())
-        assert auth["is_admin"]
+        assert auth["is_admin"] is False
+        assert (await api.get(f"{ADMIN}/overview")).status_code == 403
+        async with platform.app.state.db.raw_session() as s:
+            u = await s.scalar(select(User).where(User.email == EMAIL))
+            u.email_verified_at = datetime.now(UTC)
         assert (await api.get(f"{AUTH}/me")).json()["is_admin"]
         assert (await api.get(f"{ADMIN}/overview")).status_code == 200
         await api.post(f"{AUTH}/logout")

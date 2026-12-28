@@ -14,12 +14,13 @@ from repohive_db.alerts import (
     VALID_ALERT_EVENTS,
     deliver_alert_to_channel,
     mask_webhook_url,
+    validate_alert_webhook_url,
 )
 from repohive_db.secrets import decrypt_secret, encrypt_secret
 from sqlalchemy import desc
 
 from .control_plane import _actor_info, record_audit_log, require_feature
-from .runtime import Session, lookup, scoped, workspace_access
+from .runtime import Session, lookup, require_owner, scoped, workspace_access
 
 router = APIRouter(
     prefix="/api/v1/alerts/channels",
@@ -67,12 +68,11 @@ class TestAlertResultDTO(Contract):
     error: str | None = None
 
 
-def _validate_webhook_url(url: str) -> str:
-    cleaned = url.strip()
-    parsed = urlparse(cleaned)
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise HTTPException(422, "Webhook URL must be a valid https:// URL")
-    return cleaned
+def _validate_webhook_url(url: str, provider: str | None = None) -> str:
+    try:
+        return validate_alert_webhook_url(url, provider, check_dns=False)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 def _validate_events(events: list[str]) -> list[str]:
@@ -121,11 +121,11 @@ async def list_alert_channels(request: Request, s: Session):
     return [_to_dto(row, secret_key) for row in rows]
 
 
-@router.post("", response_model=AlertChannelDTO, status_code=201)
+@router.post("", response_model=AlertChannelDTO, status_code=201, dependencies=[require_owner])
 async def create_alert_channel(data: CreateAlertChannelInput, request: Request, s: Session):
     tid = s.info["tenant_id"]
     secret_key = request.app.state.settings.repohive_secret_key.get_secret_value()
-    url = _validate_webhook_url(data.webhook_url)
+    url = _validate_webhook_url(data.webhook_url, data.provider)
     events = _validate_events(data.events)
 
     channel = AlertChannel(
@@ -153,7 +153,7 @@ async def create_alert_channel(data: CreateAlertChannelInput, request: Request, 
     return _to_dto(channel, secret_key)
 
 
-@router.patch("/{channel_id}", response_model=AlertChannelDTO)
+@router.patch("/{channel_id}", response_model=AlertChannelDTO, dependencies=[require_owner])
 async def update_alert_channel(
     channel_id: UUID, data: UpdateAlertChannelInput, request: Request, s: Session
 ):
@@ -163,7 +163,7 @@ async def update_alert_channel(
     if data.name is not None:
         channel.name = data.name.strip()
     if data.webhook_url is not None:
-        url = _validate_webhook_url(data.webhook_url)
+        url = _validate_webhook_url(data.webhook_url, row.provider)
         channel.webhook_url_encrypted = encrypt_secret(
             secret_key, tid, "alert_webhook_url", url
         )
@@ -188,7 +188,7 @@ async def update_alert_channel(
     return _to_dto(channel, secret_key)
 
 
-@router.delete("/{channel_id}")
+@router.delete("/{channel_id}", dependencies=[require_owner])
 async def delete_alert_channel(channel_id: UUID, request: Request, s: Session):
     channel = await lookup(s, AlertChannel, channel_id)
     name = channel.name
@@ -210,7 +210,7 @@ async def delete_alert_channel(channel_id: UUID, request: Request, s: Session):
     return {"status": "deleted", "id": str(channel_id)}
 
 
-@router.post("/{channel_id}/test", response_model=TestAlertResultDTO)
+@router.post("/{channel_id}/test", response_model=TestAlertResultDTO, dependencies=[require_owner])
 async def test_alert_channel(channel_id: UUID, request: Request, s: Session):
     secret_key = request.app.state.settings.repohive_secret_key.get_secret_value()
     channel = await lookup(s, AlertChannel, channel_id)

@@ -479,11 +479,11 @@ async def test_viewer_cannot_change_repo_installation_or_pause_state(cloud):
     assert not (await api.get("/api/v1/repos")).json()[0]["paused"]
     async with app.state.db.tenant_session(tid) as s:
         await s.execute(delete(TenantMembership).where(TenantMembership.tenant_id == tid))
+    # RH-03: removed members immediately lose session access (401) instead of falling back to 'member'
     me = await api.get("/api/v1/auth/me")
-    assert me.status_code == 200 and me.json()["role"] == "member"
+    assert me.status_code == 401
     denied = await api.patch(f"/api/v1/repos/{repo['id']}/activation", json={"enabled": False})
-    assert denied.status_code == 403
-    assert denied.json()["detail"]["code"] == "repo_manage_required"
+    assert denied.status_code == 401
 
 
 @pytest.mark.parametrize("timing", ["legacy_state", "before_conversion", "after_conversion"])

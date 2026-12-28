@@ -200,6 +200,7 @@ class User(Identity, Base):
     github_login: Mapped[str | None] = mapped_column(unique=True)
     avatar_url: Mapped[str | None]
     default_tenant_id: Mapped[UUID | None] = mapped_column(ForeignKey("tenants.id"))
+    email_verified_at: Mapped[datetime | None] = mapped_column(default=None)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 
@@ -484,3 +485,49 @@ class ScimToken(Scoped, Base):
     revoked_at: Mapped[datetime | None] = mapped_column(default=None)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     __table_args__ = (Index("ix_scim_tokens_tenant_created", "tenant_id", "created_at"),)
+
+
+class SsoDomainRoute(Base):
+    """Global (non-RLS) lookup for verified SSO domains and enforce_sso routing."""
+
+    __tablename__ = "sso_domain_routes"
+    domain: Mapped[str] = mapped_column(primary_key=True)
+    tenant_id: Mapped[UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), index=True
+    )
+    enabled: Mapped[bool] = mapped_column(default=False)
+    enforce_sso: Mapped[bool] = mapped_column(default=False)
+    verified: Mapped[bool] = mapped_column(default=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(), onupdate=func.now()
+    )
+
+
+class SamlConsumedAssertion(Base):
+    """Global (non-RLS) replay cache for consumed SAML Assertion IDs."""
+
+    __tablename__ = "saml_consumed_assertions"
+    assertion_id: Mapped[str] = mapped_column(primary_key=True)
+    tenant_id: Mapped[UUID] = mapped_column(index=True)
+    expires_at: Mapped[datetime] = mapped_column(index=True)
+    consumed_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class TenantSlugRoute(Base):
+    """Global (non-RLS) slug -> tenant_id routing table for public SSO/webhook endpoints."""
+
+    __tablename__ = "tenant_slug_routes"
+    slug: Mapped[str] = mapped_column(primary_key=True)
+    tenant_id: Mapped[UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), unique=True, index=True
+    )
+
+
+class GithubInstallationRoute(Base):
+    """Global (non-RLS) GitHub installation_id -> tenant_id routing table for O(1) webhooks."""
+
+    __tablename__ = "github_installation_routes"
+    installation_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    tenant_id: Mapped[UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), index=True
+    )

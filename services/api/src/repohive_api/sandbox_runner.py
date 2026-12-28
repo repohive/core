@@ -13,7 +13,7 @@ from repohive_db import SandboxRunnerConfig
 from repohive_db.secrets import decrypt_secret, encrypt_secret
 
 from .control_plane import _actor_info, record_audit_log, require_feature
-from .runtime import Session, scoped, workspace_access
+from .runtime import Session, require_owner, scoped, workspace_access
 
 router = APIRouter(
     prefix="/api/v1/settings/sandbox-runner",
@@ -141,7 +141,7 @@ async def get_sandbox_runner_config(request: Request, s: Session):
     return _to_dto(row, secret_key, tid)
 
 
-@router.put("", response_model=SandboxRunnerConfigDTO)
+@router.put("", response_model=SandboxRunnerConfigDTO, dependencies=[require_owner])
 async def put_sandbox_runner_config(
     data: UpdateSandboxRunnerInput, request: Request, s: Session
 ):
@@ -201,7 +201,7 @@ async def put_sandbox_runner_config(
     return _to_dto(row, secret_key, tid)
 
 
-@router.post("/test", response_model=SandboxRunnerTestResultDTO)
+@router.post("/test", response_model=SandboxRunnerTestResultDTO, dependencies=[require_owner])
 async def test_sandbox_runner_config(request: Request, s: Session):
     tid = s.info["tenant_id"]
     secret_key = request.app.state.settings.repohive_secret_key.get_secret_value()

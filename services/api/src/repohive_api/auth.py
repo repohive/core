@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import time
 import re
 import secrets
 import smtplib
@@ -31,8 +33,10 @@ from repohive_db import (
     PasswordResetToken,
     ProviderKey,
     Repository,
+    SsoDomainRoute,
     Tenant,
     TenantMembership,
+    TenantSlugRoute,
     User,
     UserSession,
     WorkspaceSettings,
@@ -248,6 +252,68 @@ class LoginInput(Contract):
     password: str = Field(min_length=1, max_length=128)
 
 
+OAUTH_STATE_COOKIE_NAME = "repohive_oauth_state"
+OAUTH_STATE_TTL_SECONDS = 600
+
+
+async def _check_enforce_sso(db, *, email: str, tenant_id: UUID | None = None) -> None:
+    """Reject password/GitHub login if the user's email domain or tenant enforces SSO."""
+    domain = email.strip().lower().split("@", 1)[1] if "@" in email else ""
+    async with db.raw_session() as raw:
+        if domain:
+            route = await raw.scalar(
+                select(SsoDomainRoute).where(
+                    SsoDomainRoute.domain == domain,
+                    SsoDomainRoute.enabled.is_(True),
+                    SsoDomainRoute.enforce_sso.is_(True),
+                    SsoDomainRoute.verified.is_(True),
+                )
+            )
+            if route is not None:
+                raise HTTPException(
+                    403,
+                    "Single Sign-On (SSO) is enforced for this domain. Sign in with SSO.",
+                )
+        if tenant_id is not None:
+            t_route = await raw.scalar(
+                select(SsoDomainRoute).where(
+                    SsoDomainRoute.tenant_id == tenant_id,
+                    SsoDomainRoute.enabled.is_(True),
+                    SsoDomainRoute.enforce_sso.is_(True),
+                    SsoDomainRoute.verified.is_(True),
+                )
+            )
+            if t_route is not None:
+                raise HTTPException(
+                    403,
+                    "Single Sign-On (SSO) is enforced for this workspace. Sign in with SSO.",
+                )
+
+
+def _set_oauth_state_cookie(response: Response, nonce: str, settings: ApiSettings) -> None:
+    secure = settings.dashboard_url.startswith("https://") or settings.api_public_url.startswith(
+        "https://"
+    )
+    response.set_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        value=nonce,
+        httponly=True,
+        samesite="lax",
+        secure=secure,
+        max_age=OAUTH_STATE_TTL_SECONDS,
+        path="/",
+        domain=settings.auth_cookie_domain or None,
+    )
+
+
+def _clear_oauth_state_cookie(response: Response, settings: ApiSettings) -> None:
+    response.delete_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        path="/",
+        domain=settings.auth_cookie_domain or None,
+    )
+
+
 @router.post("/signup", response_model=AuthResponseDTO, status_code=201)
 async def signup(request: Request, response: Response, data: SignupInput):
     email = data.email.strip().lower()
@@ -256,6 +322,12 @@ async def signup(request: Request, response: Response, data: SignupInput):
 
     settings = request.app.state.settings
     db = request.app.state.db
+    request.app.state.rate_limiter.check(
+        request,
+        scope="auth:signup",
+        limit=settings.rate_limit_auth_per_minute,
+        account_key=email,
+    )
 
     async with db.raw_session() as raw:
         existing = await raw.scalar(select(User).where(User.email == email))
@@ -280,6 +352,7 @@ async def signup(request: Request, response: Response, data: SignupInput):
         s.add(user)
         await s.flush()
         token, token_hash, expires_at = issue_session_token(tid)
+        s.add(TenantSlugRoute(slug=tenant.slug, tenant_id=tid))
         s.add(TenantMembership(tenant_id=tid, user_id=user.id, role="owner"))
         s.add(WorkspaceSettings(tenant_id=tid))
         s.add(
@@ -311,12 +384,21 @@ async def login(request: Request, response: Response, data: LoginInput):
     email = data.email.strip().lower()
     settings = request.app.state.settings
     db = request.app.state.db
+    request.app.state.rate_limiter.check(
+        request,
+        scope="auth:login",
+        limit=settings.rate_limit_auth_per_minute,
+        account_key=email,
+    )
 
     async with db.raw_session() as raw:
         user = await raw.scalar(select(User).where(User.email == email))
         if user is None or not verify_password(data.password, user.password_hash):
             raise HTTPException(401, "Invalid email or password")
-        tid = user.default_tenant_id or settings.default_tenant_id
+        tid = user.default_tenant_id
+    await _check_enforce_sso(db, email=email, tenant_id=tid)
+    if tid is None:
+        raise HTTPException(403, "You are not a member of any active workspace")
     token, token_hash, expires_at = issue_session_token(tid)
     async with db.tenant_session(tid) as s:
         tenant = await s.get(Tenant, tid)
@@ -327,7 +409,9 @@ async def login(request: Request, response: Response, data: LoginInput):
                 TenantMembership.tenant_id == tid, TenantMembership.user_id == user.id
             )
         )
-        role = membership.role if membership else "member"
+        if membership is None:
+            raise HTTPException(403, "You are no longer a member of this workspace")
+        role = membership.role
         s.add(
             UserSession(
                 tenant_id=tid,
@@ -542,10 +626,12 @@ async def github_oauth_start(
             "GitHub OAuth is not configured on this server. Set GITHUB_OAUTH_CLIENT_ID and "
             "GITHUB_OAUTH_CLIENT_SECRET, or sign in with email and password.",
         )
+    nonce = secrets.token_urlsafe(24)
     state = sign_state(
         settings.repohive_secret_key.get_secret_value(),
         {
-            "nonce": secrets.token_urlsafe(12),
+            "nonce": nonce,
+            "exp": int(time.time()) + OAUTH_STATE_TTL_SECONDS,
             "next": _oauth_destination(return_to if return_to is not None else next_path, settings),
         },
     )
@@ -558,7 +644,11 @@ async def github_oauth_start(
             "state": state,
         }
     )
-    return RedirectResponse(f"https://github.com/login/oauth/authorize?{params}", status_code=302)
+    redirect = RedirectResponse(
+        f"https://github.com/login/oauth/authorize?{params}", status_code=302
+    )
+    _set_oauth_state_cookie(redirect, nonce, settings)
+    return redirect
 
 
 async def exchange_github_code(
@@ -587,6 +677,18 @@ async def github_oauth_callback(request: Request, code: str = Query(...), state:
     parsed = verify_state(secret, state)
     if parsed is None:
         raise HTTPException(400, "Invalid OAuth state")
+    exp = parsed.get("exp")
+    if not isinstance(exp, int) or int(time.time()) > exp:
+        raise HTTPException(400, "OAuth state has expired")
+    state_nonce = parsed.get("nonce")
+    cookie_nonce = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+    if (
+        not isinstance(state_nonce, str)
+        or not state_nonce
+        or not cookie_nonce
+        or not hmac.compare_digest(cookie_nonce, state_nonce)
+    ):
+        raise HTTPException(400, "Invalid OAuth state cookie")
     if (
         not settings.github_oauth_client_id
         or not settings.github_oauth_client_secret.get_secret_value()
@@ -611,17 +713,62 @@ async def github_oauth_callback(request: Request, code: str = Query(...), state:
     gh_login = profile.get("login")
     if not isinstance(gh_login, str) or not gh_login:
         raise HTTPException(400, "GitHub profile is missing a login")
-    email = profile.get("email")
-    if not email:
-        emails = (await client.get("https://api.github.com/user/emails", headers=headers)).json()
-        primary = next((e["email"] for e in emails if e.get("primary")), None)
-        email = primary or f"{gh_login}@users.noreply.github.com"
 
+    # Only trust verified email addresses from GitHub /user/emails (RH-02).
+    profile_email = profile.get("email")
+    email: str | None = (
+        profile_email.strip()
+        if isinstance(profile_email, str) and "@" in profile_email
+        else None
+    )
+    if not email:
+        emails_resp = await client.get("https://api.github.com/user/emails", headers=headers)
+        if emails_resp.status_code == 200:
+            emails = emails_resp.json()
+            if isinstance(emails, list):
+                primary_verified = next(
+                    (
+                        e["email"]
+                        for e in emails
+                        if isinstance(e, dict)
+                        and e.get("primary")
+                        and e.get("verified") is True
+                        and isinstance(e.get("email"), str)
+                    ),
+                    None,
+                )
+                any_verified = next(
+                    (
+                        e["email"]
+                        for e in emails
+                        if isinstance(e, dict)
+                        and e.get("verified") is True
+                        and isinstance(e.get("email"), str)
+                    ),
+                    None,
+                )
+                email = primary_verified or any_verified
+    if not email:
+        email = f"{gh_login}@users.noreply.github.com"
+
+    email_lower = email.lower()
+    now = datetime.now(UTC)
     db = request.app.state.db
+    await _check_enforce_sso(db, email=email_lower)
+
     async with db.raw_session() as raw:
-        user = await raw.scalar(
-            select(User).where((User.github_login == gh_login) | (User.email == email.lower()))
-        )
+        user = await raw.scalar(select(User).where(User.github_login == gh_login))
+        if user is None:
+            by_email = await raw.scalar(select(User).where(User.email == email_lower))
+            if by_email is not None:
+                # Never auto-link a GitHub OAuth login onto an unverified password account (RH-02).
+                if by_email.email_verified_at is None and by_email.password_hash is not None:
+                    raise HTTPException(
+                        409,
+                        "An unverified password account already exists for this email. "
+                        "Sign in with your password instead.",
+                    )
+                user = by_email
         if user is None:
             tid = uuid4()
             tenant = Tenant(
@@ -631,26 +778,43 @@ async def github_oauth_callback(request: Request, code: str = Query(...), state:
             )
             user = User(
                 id=uuid4(),
-                email=email.lower(),
+                email=email_lower,
                 name=profile.get("name") or gh_login or "GitHub User",
                 github_login=gh_login,
                 avatar_url=profile.get("avatar_url"),
                 default_tenant_id=tid,
+                email_verified_at=now,
             )
             is_new = True
         else:
             user.github_login = gh_login
             user.avatar_url = profile.get("avatar_url") or user.avatar_url
-            tid = user.default_tenant_id or settings.default_tenant_id
+            if user.email_verified_at is None:
+                user.email_verified_at = now
+            tid = user.default_tenant_id
             is_new = False
+
+    if not is_new:
+        await _check_enforce_sso(db, email=email_lower, tenant_id=tid)
+        if tid is None:
+            raise HTTPException(403, "You are not a member of any active workspace")
 
     token, token_hash, expires_at = issue_session_token(tid)
     async with db.tenant_session(tid) as s:
         if is_new:
             s.add_all([tenant, user])
             await s.flush()
+            s.add(TenantSlugRoute(slug=tenant.slug, tenant_id=tid))
             s.add(TenantMembership(tenant_id=tid, user_id=user.id, role="owner"))
             s.add(WorkspaceSettings(tenant_id=tid))
+        else:
+            membership = await s.scalar(
+                select(TenantMembership).where(
+                    TenantMembership.tenant_id == tid, TenantMembership.user_id == user.id
+                )
+            )
+            if membership is None:
+                raise HTTPException(403, "You are no longer a member of this workspace")
         s.add(
             UserSession(
                 tenant_id=tid,
@@ -661,6 +825,7 @@ async def github_oauth_callback(request: Request, code: str = Query(...), state:
         )
 
     redirect = RedirectResponse(_oauth_destination(parsed.get("next"), settings), status_code=302)
+    _clear_oauth_state_cookie(redirect, settings)
     _set_session_cookie(redirect, token, settings)
     return redirect
 
@@ -705,6 +870,12 @@ def _send_reset_email_sync(settings, to_email: str, reset_url: str) -> None:
 async def forgot_password(data: ForgotPasswordInput, request: Request):
     email = data.email.strip().lower()
     settings = request.app.state.settings
+    request.app.state.rate_limiter.check(
+        request,
+        scope="auth:forgot-password",
+        limit=settings.rate_limit_auth_per_minute,
+        account_key=email,
+    )
     db = request.app.state.db
     generic = ForgotPasswordResponseDTO(
         status="ok",
@@ -749,6 +920,11 @@ async def forgot_password(data: ForgotPasswordInput, request: Request):
 
 @router.post("/reset-password", response_model=ResetPasswordResponseDTO)
 async def reset_password(data: ResetPasswordInput, request: Request):
+    request.app.state.rate_limiter.check(
+        request,
+        scope="auth:reset-password",
+        limit=request.app.state.settings.rate_limit_auth_per_minute,
+    )
     db = request.app.state.db
     token_hash = hash_session_token(data.token.strip())
     now = datetime.now(UTC)

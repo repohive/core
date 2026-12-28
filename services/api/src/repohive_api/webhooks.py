@@ -22,6 +22,7 @@ from repohive_db import (
     AgentRun,
     Database,
     GithubInstallation,
+    GithubInstallationRoute,
     Repository,
     WebhookDelivery,
     WorkspaceSettings,
@@ -266,29 +267,64 @@ async def github(
     body = await request.body()
     settings = request.app.state.settings
     secret_key = settings.repohive_secret_key.get_secret_value()
-    tid: UUID | None = None
+    tid: UUID | None = getattr(request.state, 'verified_webhook_tenant_id', None)
     db = request.app.state.db
     server = github_app_credentials(settings)
-    if server.webhook_secret and verify_signature(
+    if tid is not None:
+        pass
+    elif server.webhook_secret and verify_signature(
         server.webhook_secret.encode(), body, x_hub_signature_256
     ):
         tid = await _linked_tenant(db, settings.default_tenant_id, body)
         if tid is None:
             return {"status": "ignored_unlinked"}
-    elif x_hub_signature_256:
-        for candidate in await tenant_ids(db, settings.default_tenant_id):
-            async with db.tenant_session(candidate) as s:
-                encrypted = await s.scalar(
-                    select(WorkspaceSettings.github_webhook_secret_enc).where(
-                        WorkspaceSettings.tenant_id == candidate
+    elif x_hub_signature_256 and x_hub_signature_256.startswith("sha256="):
+        # O(1) candidate lookup via installation.id route or default tenant (RH-12)
+        candidate: UUID | None = None
+        try:
+            raw_obj = json.loads(body)
+            inst_id = (
+                raw_obj.get("installation", {}).get("id")
+                if isinstance(raw_obj, dict) and isinstance(raw_obj.get("installation"), dict)
+                else None
+            )
+        except ValueError:
+            inst_id = None
+        if isinstance(inst_id, int):
+            async with db.raw_session() as raw:
+                route = await raw.get(GithubInstallationRoute, inst_id)
+                if route is not None:
+                    candidate = route.tenant_id
+        candidates: list[UUID] = []
+        if candidate is not None:
+            candidates.append(candidate)
+        if settings.default_tenant_id not in candidates:
+            candidates.append(settings.default_tenant_id)
+        # Only inspect non-default tenants that explicitly configured a custom webhook secret
+        # (0 rows in standard cloud mode -> O(1)).
+        async with db.raw_session() as raw:
+            custom_tids = (
+                await raw.scalars(
+                    select(WorkspaceSettings.tenant_id).where(
+                        WorkspaceSettings.github_webhook_secret_enc.is_not(None)
                     )
                 )
-            if not encrypted:
-                continue
-            wh_secret = decrypt_secret(secret_key, candidate, "github_webhook_secret", encrypted)
-            if wh_secret and verify_signature(wh_secret.encode(), body, x_hub_signature_256):
-                tid = candidate
-                break
+            ).all()
+        for ct in custom_tids:
+            if ct not in candidates:
+                candidates.append(ct)
+        for cand in candidates:
+            async with db.tenant_session(cand) as s:
+                encrypted = await s.scalar(
+                    select(WorkspaceSettings.github_webhook_secret_enc).where(
+                        WorkspaceSettings.tenant_id == cand
+                    )
+                )
+            if encrypted:
+                wh_secret = decrypt_secret(secret_key, cand, "github_webhook_secret", encrypted)
+                if wh_secret and verify_signature(wh_secret.encode(), body, x_hub_signature_256):
+                    tid = cand
+                    break
     if tid is None:
         raise HTTPException(401, "Invalid GitHub signature")
     if not x_github_delivery or not x_github_event:
@@ -407,3 +443,47 @@ async def replay_stored_webhook(
         return "failed", None, f"{type(exc).__name__}: {exc}"
 
     return "replayed", (run.id if run else None), None
+
+
+@router.post(
+    "/webhooks/github/{tenant_slug}",
+    response_model=DeliveryResult,
+    response_model_exclude_none=True,
+)
+async def github_tenant(
+    tenant_slug: str,
+    request: Request,
+    x_hub_signature_256: str | None = Header(None),
+    x_github_delivery: str | None = Header(None),
+    x_github_event: str | None = Header(None),
+):
+    body = await request.body()
+    settings = request.app.state.settings
+    secret_key = settings.repohive_secret_key.get_secret_value()
+    db = request.app.state.db
+    async with db.raw_session() as raw:
+        route = await raw.get(TenantSlugRoute, tenant_slug.strip())
+    if route is None:
+        raise HTTPException(401, "Invalid GitHub signature")
+    candidate = route.tenant_id
+    verified = False
+    server = github_app_credentials(settings)
+    if server.webhook_secret and verify_signature(
+        server.webhook_secret.encode(), body, x_hub_signature_256
+    ):
+        verified = True
+    elif x_hub_signature_256 and x_hub_signature_256.startswith("sha256="):
+        async with db.tenant_session(candidate) as s:
+            encrypted = await s.scalar(
+                select(WorkspaceSettings.github_webhook_secret_enc).where(
+                    WorkspaceSettings.tenant_id == candidate
+                )
+            )
+        if encrypted:
+            wh_secret = decrypt_secret(secret_key, candidate, "github_webhook_secret", encrypted)
+            if wh_secret and verify_signature(wh_secret.encode(), body, x_hub_signature_256):
+                verified = True
+    if not verified:
+        raise HTTPException(401, "Invalid GitHub signature")
+    request.state.verified_webhook_tenant_id = candidate
+    return await github(request, x_hub_signature_256, x_github_delivery, x_github_event)

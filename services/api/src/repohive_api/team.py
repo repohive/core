@@ -10,7 +10,7 @@ from pydantic import Field
 from repohive_billing import FeatureKey
 from repohive_contracts.core import Contract
 from repohive_db import Tenant, TenantMembership, User, UserSession, WorkspaceInvite
-from sqlalchemy import desc, select
+from sqlalchemy import delete, desc, select
 
 from .auth import _set_session_cookie
 from .control_plane import record_audit_log, require_feature
@@ -156,7 +156,7 @@ async def create_team_invite(data: CreateInviteInput, request: Request, s: Sessi
     if invite_email is not None and "@" not in invite_email:
         raise HTTPException(422, "Enter a valid email address")
 
-    raw_token = f"inv_{secrets.token_urlsafe(32)}"
+    raw_token = f"inv_{s.info['tenant_id'].hex}_{secrets.token_urlsafe(24)}"
     token_hash = hash_session_token(raw_token)
     expires_at = datetime.now(UTC) + timedelta(days=INVITE_TTL_DAYS)
     invite = WorkspaceInvite(
@@ -234,13 +234,27 @@ async def accept_team_invite(token: str, request: Request, response: Response):
 
     db = request.app.state.db
     settings = request.app.state.settings
-    token_hash = hash_session_token(token.strip())
+    cleaned_token = token.strip()
+    token_hash = hash_session_token(cleaned_token)
     now = datetime.now(UTC)
+
+    parsed_tid: UUID | None = None
+    if cleaned_token.startswith("inv_"):
+        parts = cleaned_token.split("_", 2)
+        if len(parts) == 3:
+            try:
+                parsed_tid = UUID(hex=parts[1])
+            except ValueError:
+                parsed_tid = None
 
     async with db.raw_session() as raw:
         user = await raw.get(User, uid)
         if user is None:
             raise HTTPException(401, "User not found")
+        user_email_val = user.email
+
+    invite_ctx = db.tenant_session(parsed_tid) if parsed_tid else db.raw_session()
+    async with invite_ctx as raw:
         invite = await raw.scalar(
             select(WorkspaceInvite).where(WorkspaceInvite.token_hash == token_hash)
         )
@@ -252,7 +266,7 @@ async def accept_team_invite(token: str, request: Request, response: Response):
             raise HTTPException(409, "Invite has already been accepted")
         if _normalize_dt(invite.expires_at) <= now:
             raise HTTPException(410, "Invite has expired")
-        if invite.email and invite.email.lower() != user.email.lower():
+        if invite.email and invite.email.lower() != user_email_val.lower():
             raise HTTPException(
                 403,
                 f"This invite is restricted to {invite.email}",
@@ -260,7 +274,7 @@ async def accept_team_invite(token: str, request: Request, response: Response):
         target_tid = invite.tenant_id
         invite_role = invite.role
         invite_id = invite.id
-        user_email = user.email
+        user_email = user_email_val
 
     new_token, new_token_hash, expires_at = issue_session_token(target_tid)
     async with db.tenant_session(target_tid) as ts:
@@ -392,6 +406,15 @@ async def remove_team_member(user_id: UUID, request: Request, s: Session):
 
     user = await s.get(User, user_id)
     target_email = user.email if user else str(user_id)
+    tid = s.info["tenant_id"]
+    await s.execute(
+        delete(UserSession).where(
+            UserSession.tenant_id == tid,
+            UserSession.user_id == user_id,
+        )
+    )
+    if user is not None and user.default_tenant_id == tid:
+        user.default_tenant_id = None
     await s.delete(membership)
     await record_audit_log(
         s,

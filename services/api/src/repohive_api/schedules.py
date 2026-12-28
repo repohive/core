@@ -16,7 +16,7 @@ from sqlalchemy import desc
 
 from .control_plane import _actor_info, record_audit_log, require_feature
 from .runs import dispatch, queue_run
-from .runtime import Session, lookup, scoped, tenant_ids, workspace_access
+from .runtime import Session, lookup, require_maintainer, scoped, tenant_ids, workspace_access
 
 router = APIRouter(
     prefix="/api/v1/schedules",
@@ -231,7 +231,7 @@ async def list_schedules(s: Session):
     return [_to_dto(row, repo_names) for row in rows]
 
 
-@router.post("", response_model=ScheduledRunDTO, status_code=201)
+@router.post("", response_model=ScheduledRunDTO, status_code=201, dependencies=[require_maintainer])
 async def create_schedule(data: CreateScheduledRunInput, request: Request, s: Session):
     tid = s.info["tenant_id"]
     repo = await lookup(s, Repository, data.repo_id)
@@ -267,7 +267,7 @@ async def create_schedule(data: CreateScheduledRunInput, request: Request, s: Se
     return _to_dto(sched, {repo.id: repo.full_name})
 
 
-@router.patch("/{schedule_id}", response_model=ScheduledRunDTO)
+@router.patch("/{schedule_id}", response_model=ScheduledRunDTO, dependencies=[require_maintainer])
 async def update_schedule(
     schedule_id: UUID, data: UpdateScheduledRunInput, request: Request, s: Session
 ):
@@ -310,7 +310,7 @@ async def update_schedule(
     return _to_dto(sched, {repo.id: repo.full_name})
 
 
-@router.delete("/{schedule_id}")
+@router.delete("/{schedule_id}", dependencies=[require_maintainer])
 async def delete_schedule(schedule_id: UUID, request: Request, s: Session):
     sched = await lookup(s, ScheduledRun, schedule_id)
     name = sched.name
@@ -331,7 +331,7 @@ async def delete_schedule(schedule_id: UUID, request: Request, s: Session):
     return {"status": "deleted", "id": str(schedule_id)}
 
 
-@router.post("/{schedule_id}/trigger", response_model=TriggerScheduleResultDTO)
+@router.post("/{schedule_id}/trigger", response_model=TriggerScheduleResultDTO, dependencies=[require_maintainer])
 async def trigger_schedule(schedule_id: UUID, request: Request, s: Session):
     tid = s.info["tenant_id"]
     sched = await lookup(s, ScheduledRun, schedule_id)
@@ -364,15 +364,14 @@ async def dispatch_due_schedules(app, *, now: datetime | None = None) -> int:
     dispatched: list[tuple[UUID, UUID]] = []
     for tid in await tenant_ids(app.state.db, app.state.settings.default_tenant_id):
         async with app.state.db.tenant_session(tid) as s:
-            due = (
-                await s.scalars(
-                    scoped(s, ScheduledRun).where(
-                        ScheduledRun.enabled.is_(True),
-                        ScheduledRun.next_run_at.is_not(None),
-                        ScheduledRun.next_run_at <= current,
-                    )
-                )
-            ).all()
+            stmt = scoped(s, ScheduledRun).where(
+                ScheduledRun.enabled.is_(True),
+                ScheduledRun.next_run_at.is_not(None),
+                ScheduledRun.next_run_at <= current,
+            )
+            if s.get_bind().dialect.name == "postgresql":
+                stmt = stmt.with_for_update(skip_locked=True)
+            due = (await s.scalars(stmt)).all()
             for sched in due:
                 try:
                     run_id = await _trigger_schedule_in_session(

@@ -25,6 +25,14 @@ class ApiSettings(BaseSettings, GitHubAppSettings):
     api_public_url: str = "http://localhost:8000"
     self_hosted: bool = False
     repohive_env: str = "development"
+    enable_dev_endpoints: bool = Field(
+        default=False, validation_alias="REPOHIVE_ENABLE_DEV_ENDPOINTS"
+    )
+    rate_limit_enabled: bool = Field(
+        default=True, validation_alias="REPOHIVE_RATE_LIMIT_ENABLED"
+    )
+    rate_limit_auth_per_minute: int = 30
+    rate_limit_contact_per_minute: int = 10
     seed_demo_data: bool = False
     default_tenant_id: UUID = UUID(int=1)
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
@@ -49,7 +57,7 @@ class ApiSettings(BaseSettings, GitHubAppSettings):
 
     def __init__(self, **values):
         # Support the Python field names without accepting unprefixed environment variables.
-        for name in ("admin_emails", "admin_logins"):
+        for name in ("admin_emails", "admin_logins", "enable_dev_endpoints", "rate_limit_enabled"):
             if name in values:
                 values[f"REPOHIVE_{name.upper()}"] = values.pop(name)
         super().__init__(**values)
