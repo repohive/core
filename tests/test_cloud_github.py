@@ -233,7 +233,7 @@ async def test_login_return_destinations(cloud):
         ("/dashboard/settings?tab=github#app", dashboard + "/dashboard/settings?tab=github#app"),
         ("/dashboard/runs?tag=a%2Fb&tag=c%26d", dashboard + "/dashboard/runs?tag=a%2Fb&tag=c%26d"),
         (admin + "/admin/audit?page=2", admin + "/admin/audit?page=2"),
-        (admin + "/login?r=/admin", admin + "/admin"),
+        (admin + "/login?r=/admin", admin + "/"),
         (dashboard + "/signup", dashboard + "/dashboard"),
         (dashboard + "/welcome", dashboard + "/welcome"),
         (admin + "/tenants?q=demo", admin + "/tenants?q=demo"),

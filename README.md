@@ -31,7 +31,7 @@ Core is the backend of RepoHive. The [`repohive/platform`](https://github.com/re
 | Repository | Live URL | Purpose |
 | --- | --- | --- |
 | [`repohive/core`](https://github.com/repohive/core) | `https://platform.repohive.stashdev.com/api/*` | Backend API, Temporal workers, and shared Python packages (this repo) |
-| [`repohive/platform`](https://github.com/repohive/platform) | `https://platform.repohive.stashdev.com` | Logged-in control plane (`/dashboard/*`, `/admin`, same-origin `/api/*` proxy) |
+| [`repohive/platform`](https://github.com/repohive/platform) | `https://platform.repohive.stashdev.com` | Logged-in control plane (`/dashboard/*`, same-origin `/api/*` proxy); the operator console is served at root paths (`/`, `/runs`, `/tenants`, …) on `admin.repohive.stashdev.com` |
 | [`repohive/site`](https://github.com/repohive/site) | `https://repohive.stashdev.com` | Public marketing site and pricing |
 | [`repohive/docs`](https://github.com/repohive/docs) | `https://docs.repohive.stashdev.com` | Searchable documentation site |
 | [`repohive/mobile`](https://github.com/repohive/mobile) | `https://platform.repohive.stashdev.com` | Expo and React Native shell for the console |
@@ -188,7 +188,7 @@ have confirmed.
 
 `GET /api/v1/auth/me` returns `is_admin`. The API enforces the allowlist on every `/api/v1/admin/*` request, including the instance overview, tenant and repository controls, contacts, runs, cancellations, and audit logs.
 
-For the hosted admin console, serve `admin.repohive.stashdev.com` over HTTPS. Set `DASHBOARD_URL` and `API_PUBLIC_URL` to `https://platform.repohive.stashdev.com`, add both full HTTPS origins to the `CORS_ORIGINS` JSON array, and set `AUTH_COOKIE_DOMAIN=.repohive.stashdev.com`. All subdomains within that cookie domain must be trusted. Send admin API requests with credentials. To start login, navigate to the platform's OAuth start endpoint with the admin destination URL-encoded.
+For the hosted admin console, serve `admin.repohive.stashdev.com` over HTTPS. The console lives at that host's root paths (`/`, `/tenants`, `/tenants/[id]`, `/contacts`, `/runs`, `/audit`), with operator sign-in at `/login`; `/admin` and `/admin/*` return 404 on both the `admin.` and `platform.` hosts. Set `DASHBOARD_URL` and `API_PUBLIC_URL` to `https://platform.repohive.stashdev.com`, add both full HTTPS origins to the `CORS_ORIGINS` JSON array, and set `AUTH_COOKIE_DOMAIN=.repohive.stashdev.com`. All subdomains within that cookie domain must be trusted. Send admin API requests with credentials. To start login, navigate to the platform's OAuth start endpoint with the admin destination URL-encoded.
 
 ```text
 https://platform.repohive.stashdev.com/api/v1/auth/github/start?return_to=https%3A%2F%2Fadmin.repohive.stashdev.com%2F

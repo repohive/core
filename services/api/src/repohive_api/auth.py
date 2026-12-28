@@ -519,7 +519,8 @@ def _oauth_destination(value: str | None, settings: ApiSettings) -> str:
             default_port
         ):
             if not _oauth_path_is_safe(target.path):
-                landing = "/admin" if (origin.hostname or "").startswith("admin.") else "/dashboard"
+                # The operator console is served at the root of the admin.* host; /admin is a 404.
+                landing = "/" if (origin.hostname or "").startswith("admin.") else "/dashboard"
                 return urlunsplit((origin.scheme, origin.netloc, landing, "", ""))
             return urlunsplit(
                 (origin.scheme, origin.netloc, target.path, target.query, target.fragment)
