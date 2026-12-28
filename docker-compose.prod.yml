@@ -72,7 +72,7 @@ services:
       - "127.0.0.1:8000:8000"
 
   docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy:0.3.2
+    image: tecnativa/docker-socket-proxy:3.4
     restart: unless-stopped
     environment:
       CONTAINERS: 1
