@@ -44,7 +44,15 @@ from .repo_activation import (
     require_repo_manager,
     require_repo_manager_user,
 )
-from .runtime import Session, lookup, require_maintainer, require_owner, resolve_user_session, scoped, workspace_access
+from .runtime import (
+    Session,
+    lookup,
+    require_maintainer,
+    require_owner,
+    resolve_user_session,
+    scoped,
+    workspace_access,
+)
 from .security import (
     SESSION_COOKIE_NAME,
     decrypt_secret,

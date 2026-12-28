@@ -5,13 +5,14 @@ import hashlib
 import re
 import secrets
 import xml.etree.ElementTree as ET
-from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 import zlib
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlsplit, urlunsplit
 from uuid import UUID, uuid4
+from xml.sax.saxutils import escape as xml_escape
+from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
@@ -38,7 +39,7 @@ from sqlalchemy import delete, desc, select
 
 from .auth import _set_session_cookie
 from .control_plane import record_audit_log, require_feature
-from .runtime import Session, is_superadmin, lookup, scoped, tenant_ids, workspace_access
+from .runtime import Session, is_superadmin, lookup, scoped, workspace_access
 from .security import issue_session_token
 
 SAML_NS = "urn:oasis:names:tc:SAML:2.0:assertion"

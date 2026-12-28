@@ -19,11 +19,14 @@ from repohive_api.app import create_app
 from repohive_api.runtime import ApiDependencies, MemoryStarter
 from repohive_api.security import sign_state
 from repohive_api.settings import ApiSettings
-from repohive_api.sso import _build_authn_request_redirect, _build_sp_metadata_xml, validate_saml_response
-from repohive_db import AlertChannel, Tenant, TenantMembership, User
+from repohive_api.sso import (
+    _build_authn_request_redirect,
+    _build_sp_metadata_xml,
+    validate_saml_response,
+)
+from repohive_db import AlertChannel
 from repohive_db.alerts import deliver_alert_to_channel, validate_alert_webhook_url
 from repohive_db.secrets import encrypt_secret
-from sqlalchemy import select
 
 
 def _make_app(tmp_path, *, github_http_client=None, **overrides):

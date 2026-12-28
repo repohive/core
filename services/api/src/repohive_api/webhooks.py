@@ -24,6 +24,7 @@ from repohive_db import (
     GithubInstallation,
     GithubInstallationRoute,
     Repository,
+    TenantSlugRoute,
     WebhookDelivery,
     WorkspaceSettings,
 )

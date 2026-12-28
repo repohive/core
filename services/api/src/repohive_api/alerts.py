@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Literal
-from urllib.parse import urlparse
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -163,7 +162,7 @@ async def update_alert_channel(
     if data.name is not None:
         channel.name = data.name.strip()
     if data.webhook_url is not None:
-        url = _validate_webhook_url(data.webhook_url, row.provider)
+        url = _validate_webhook_url(data.webhook_url, channel.provider)
         channel.webhook_url_encrypted = encrypt_secret(
             secret_key, tid, "alert_webhook_url", url
         )
