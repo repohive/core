@@ -26,6 +26,7 @@ from . import (
     auth,
     control_plane,
     mobile_push,
+    plan_boards,
     routes,
     sandbox_runner,
     schedules,
@@ -225,6 +226,7 @@ def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None
 
     app.include_router(webhooks.router)
     app.include_router(routes.router)
+    app.include_router(plan_boards.router)
     app.include_router(routes.public)
     app.include_router(auth.router)
     app.include_router(admin.router)

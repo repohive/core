@@ -23,6 +23,8 @@ from repohive_db import (
     Database,
     GithubInstallation,
     GithubInstallationRoute,
+    PlanBoard,
+    PlanItem,
     Repository,
     TenantSlugRoute,
     WebhookDelivery,
@@ -38,12 +40,49 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .github_installations import GITHUB_API, app_headers
+from .plan_boards import _compute_board_status, find_next_ready_task
 from .repo_activation import locked_workspace
+from .repo_health import check_repo_activation_health
 from .runs import dispatch, preflight_new_repository_run, queue_run
 from .runtime import scoped, tenant_ids
 from .security import decrypt_secret
 
 router = APIRouter()
+
+
+async def _best_effort_issue_comment(access, issue_number: int | None, body: str) -> None:
+    if issue_number is None:
+        return
+    try:
+        await access.post(
+            f"/issues/{issue_number}/comments",
+            json={"body": body},
+            issues="write",
+        )
+    except Exception:
+        pass
+
+
+async def _best_effort_react_eyes(access, comment_id: int | None) -> None:
+    if comment_id is None:
+        return
+    try:
+        await access.post(
+            f"/issues/comments/{comment_id}/reactions",
+            json={"content": "eyes"},
+            issues="write",
+        )
+    except Exception:
+        pass
+
+
+def _delivery_rejection_status(detail: str) -> str:
+    low = detail.lower()
+    if any(k in low for k in ("plan", "upgrade", "team", "enterprise", "entitlement", "feature")):
+        return "plan_gated"
+    if any(k in low for k in ("permission", "collaborator", "maintainer", "write access", "unauthorized", "bot")):
+        return "unauthorized"
+    return "rejected"
 
 
 async def sync_installation(s, event, request: Request, *, hosted_app_configured: bool) -> bool:
@@ -93,7 +132,7 @@ async def sync_installation(s, event, request: Request, *, hosted_app_configured
         )
         if removed:
             stmt = stmt.where(Repository.github_id.in_(removed))
-        await s.execute(stmt.values(enabled=False))
+        await s.execute(stmt.values(enabled=False, activation_status="app_access_lost", activation_error="Repository removed from GitHub App installation."))
     for item in added:
         repo = await s.scalar(scoped(s, Repository).where(Repository.github_id == item.id))
         if repo is None:
@@ -110,14 +149,101 @@ async def sync_installation(s, event, request: Request, *, hosted_app_configured
 
 
 async def trigger(s, request, event_name, event, delivery, *, replay: bool = False):
+    dashboard_url = request.app.state.settings.dashboard_url.rstrip("/")
     repo = await s.scalar(scoped(s, Repository).where(Repository.github_id == event.repository.id))
+    is_slash_comment = (
+        isinstance(event, IssueCommentPayload)
+        and event.action == "created"
+        and (event.comment.body or "").strip().startswith("/")
+    )
     if not repo or not repo.enabled or repo.paused:
+        if is_slash_comment and repo is not None:
+            install = await s.scalar(
+                scoped(s, GithubInstallation).where(GithubInstallation.id == repo.installation_id)
+            )
+            if install is not None and install.suspended_at is None:
+                access = request.app.state.access(install, repo)
+                reason = (
+                    "Repository is paused in RepoHive."
+                    if repo.paused
+                    else "RepoHive isn't activated on this repository yet."
+                )
+                if delivery is not None:
+                    delivery.status = "not_activated" if not repo.paused else "ignored"
+                    delivery.error_message = reason
+                await _best_effort_issue_comment(
+                    access,
+                    event.issue.number,
+                    f"{reason} Manage repository activation at {dashboard_url}/dashboard/repos.",
+                )
         return None
     install = await s.scalar(
         scoped(s, GithubInstallation).where(GithubInstallation.id == repo.installation_id)
     )
     if install.github_id != event.installation.id or install.suspended_at:
         raise HTTPException(403, "Installation unavailable")
+    if isinstance(event, PushPayload) and not event.deleted:
+        pushed_branch = event.ref.removeprefix("refs/heads/")
+        if pushed_branch == (repo.default_branch or "main"):
+            try:
+                await check_repo_activation_health(s, request, repo, fire_alert=True)
+            except Exception:
+                pass
+
+    if (
+        isinstance(event, PullRequestPayload)
+        and event.action == "closed"
+        and bool(getattr(event.pull_request, "merged", False))
+    ):
+        pr_num = event.pull_request.number
+        linked_item = await s.scalar(
+            scoped(s, PlanItem)
+            .join(PlanBoard, PlanItem.board_id == PlanBoard.id)
+            .where(PlanBoard.repo_id == repo.id, PlanItem.pr_number == pr_num)
+        )
+        if linked_item is not None:
+            linked_item.pr_merged = True
+            linked_item.status = "done"
+            board = await s.get(PlanBoard, linked_item.board_id)
+            tasks = (
+                await s.scalars(scoped(s, PlanItem).where(PlanItem.board_id == linked_item.board_id))
+            ).all()
+            if board is not None:
+                board.status = _compute_board_status(tasks)
+                await s.flush()
+                if board.auto_run_next:
+                    next_task, _ = find_next_ready_task(tasks)
+                    if next_task is not None:
+                        access = request.app.state.access(install, repo)
+                        reader = await GitHubBaseReader.at_branch(access, repo.default_branch or "main")
+                        ctx = dict(
+                            actor=event.sender.login,
+                            number=board.issue_number,
+                            issue_title=board.issue_title,
+                            head_sha=None,
+                            base_branch=repo.default_branch or "main",
+                            request=(
+                                f"Implement approved plan task {next_task.key}: {next_task.title}\n"
+                                f"Issue #{board.issue_number}: {board.issue_title or ''}\n"
+                                f"{next_task.description or ''}"
+                            ).strip(),
+                        )
+                        next_task.status = "in_progress"
+                        board.status = "in_progress"
+                        return await queue_run(
+                            request,
+                            s,
+                            repo,
+                            "build",
+                            "auto_next",
+                            reader.base_sha,
+                            ctx,
+                            delivery,
+                            task_id=next_task.id,
+                            replay=replay,
+                        )
+        return None
+
     await preflight_new_repository_run(request, s)
     access = request.app.state.access(install, repo)
     subject = getattr(event, "pull_request", None) or getattr(event, "issue", None)
@@ -169,48 +295,151 @@ async def trigger(s, request, event_name, event, delivery, *, replay: bool = Fal
         base_branch, head_sha = pr["base"]["ref"], commit_sha(pr["head"]["sha"])
     else:
         reader = await GitHubBaseReader.resolve(access)
-    policy = RepoPolicy.model_validate_json(await reader.read(".agents/policy.json") or "{}")
+
+    raw_policy = await reader.read(".agents/policy.json")
+    if not raw_policy and is_slash_comment:
+        if delivery is not None:
+            delivery.status = "not_activated"
+            delivery.error_message = ".agents/policy.json not found on default branch"
+        await _best_effort_issue_comment(
+            access,
+            event.issue.number,
+            f"RepoHive isn't activated on this repository yet (`.agents/policy.json` is missing from `{base_branch}`). "
+            f"Activate it at {dashboard_url}/dashboard/repos.",
+        )
+        return None
+    policy = RepoPolicy.model_validate_json(raw_policy or "{}")
     sender = event.sender
     author = getattr(event, "comment", None) or getattr(event, "review", None) or subject
     association = (
         author.author_association if author and author.user.id == sender.id else "COLLABORATOR"
     )
-    agent = authorize_trigger(
-        policy,
-        kind=kind,
-        value=value,
-        login=sender.login,
-        association=association,
-        live_permission=await access.permission(sender.login),
-        bot=sender.type != "User",
-        fork=fork,
+    issue_num_for_reply = (
+        event.issue.number
+        if isinstance(event, (IssueCommentPayload, IssuesPayload))
+        else (pr["number"] if pr else None)
     )
+    try:
+        agent = authorize_trigger(
+            policy,
+            kind=kind,
+            value=value,
+            login=sender.login,
+            association=association,
+            live_permission=await access.permission(sender.login),
+            bot=sender.type != "User",
+            fork=fork,
+        )
+    except PermissionError as exc:
+        if is_slash_comment:
+            if delivery is not None:
+                delivery.status = _delivery_rejection_status(str(exc))
+                delivery.error_message = str(exc)
+            await _best_effort_issue_comment(
+                access,
+                issue_num_for_reply,
+                f"RepoHive could not run `{value.split()[0]}`: {exc}",
+            )
+        raise
     if agent in {"review", "rebase"} and not pr:
         return None
     if agent == "rebase" and pr:
-        # pr.base.sha is the base tip recorded when the PR last changed, not the
-        # current base branch tip, so pin the rebase target to the live branch.
         reader = await GitHubBaseReader.at_branch(access, pr["base"]["ref"])
         policy = RepoPolicy.model_validate_json(await reader.read(".agents/policy.json") or "{}")
         enabled(policy, agent)
-    # Signed repository metadata supersedes the installation's abbreviated repository list.
     repo.is_private, repo.default_branch = event.repository.private, event.repository.default_branch
     if pr is not None:
         number, title, body = pr["number"], pr.get("title"), pr.get("body")
-    elif isinstance(event, IssuesPayload):
+    elif isinstance(event, (IssuesPayload, IssueCommentPayload)):
         number, title, body = event.issue.number, event.issue.title, event.issue.body
     else:
         return None
+
+    if agent == "plan" and is_slash_comment:
+        await _best_effort_react_eyes(access, getattr(event.comment, "id", None))
+
+    task_id = None
+    extra_request = None
+    if agent == "build":
+        parts = value.split() if kind == "command" else []
+        requested_key = parts[1].strip() if len(parts) > 1 else None
+        board = await s.scalar(
+            scoped(s, PlanBoard).where(
+                PlanBoard.repo_id == repo.id, PlanBoard.issue_number == number
+            )
+        )
+        if board is None:
+            msg = "No plan board exists for this issue yet. Comment `/plan` first to generate tasks."
+            if delivery is not None:
+                delivery.status = "ignored"
+                delivery.error_message = msg
+            await _best_effort_issue_comment(access, number, msg)
+            return None
+        tasks = (
+            await s.scalars(scoped(s, PlanItem).where(PlanItem.board_id == board.id))
+        ).all()
+        target_task, reason = find_next_ready_task(tasks, requested_key)
+        if target_task is None:
+            msg = reason or "No approved task is ready to build."
+            if delivery is not None:
+                delivery.status = "ignored"
+                delivery.error_message = msg
+            await _best_effort_issue_comment(
+                access,
+                number,
+                f"{msg} View board: {dashboard_url}/dashboard/plans?board={board.id}",
+            )
+            return None
+        task_id = target_task.id
+        target_task.status = "in_progress"
+        board.status = "in_progress"
+        extra_request = (
+            f"Implement approved plan task {target_task.key}: {target_task.title}\n"
+            f"{target_task.description or ''}\n"
+            f"Allowed file scope: {', '.join(target_task.file_scope)}"
+        ).strip()
+
     context = dict(
         actor=sender.login,
         number=number,
+        issue_title=title,
         head_sha=head_sha,
         base_branch=base_branch,
-        request="\n".join(filter(None, [title, body, value if kind == "command" else None])),
+        request="\n".join(
+            filter(None, [title, body, extra_request, value if kind == "command" else None])
+        ),
     )
-    return await queue_run(
-        request, s, repo, agent, kind, reader.base_sha, context, delivery, replay=replay
-    )
+    try:
+        return await queue_run(
+            request,
+            s,
+            repo,
+            agent,
+            kind,
+            reader.base_sha,
+            context,
+            delivery,
+            task_id=task_id,
+            replay=replay,
+        )
+    except HTTPException as exc:
+        if is_slash_comment and exc.status_code in {402, 403, 409}:
+            detail_str = str(exc.detail)
+            status_val = _delivery_rejection_status(detail_str)
+            if delivery is not None:
+                delivery.status = status_val
+                delivery.error_message = detail_str
+            upgrade_hint = (
+                f" Upgrade your plan at {dashboard_url}/dashboard/billing."
+                if status_val == "plan_gated"
+                else ""
+            )
+            await _best_effort_issue_comment(
+                access,
+                number,
+                f"RepoHive could not start `{agent}`: {detail_str}.{upgrade_hint}",
+            )
+        raise
 
 
 async def _linked_tenant(db: Database, default_tenant_id: UUID, body: bytes) -> UUID | None:
@@ -376,25 +605,39 @@ async def github(
                 synced = await sync_installation(
                     s, event, request, hosted_app_configured=server.configured
                 )
+                delivery = await s.get(WebhookDelivery, delivery_id)
+                if delivery is not None:
+                    delivery.status = "synced" if synced else "ignored_unlinked"
                 response = {"status": "synced" if synced else "ignored_unlinked"}
             else:
                 delivery = await s.get(WebhookDelivery, delivery_id)
                 try:
                     run = await trigger(s, request, x_github_event, event, delivery)
                 except PermissionError as exc:
+                    if delivery is not None and delivery.status == "processed":
+                        delivery.status = _delivery_rejection_status(str(exc))
+                        delivery.error_message = str(exc)
                     rejection = HTTPException(403, str(exc))
                 except HTTPException as exc:
                     quota_hold = (exc.status_code == 409 and isinstance(exc.detail, dict)
                                   and exc.detail.get("code") == "repo_limit_reached")
                     if exc.status_code != 403 and not quota_hold:
                         raise
+                    if delivery is not None and delivery.status == "processed":
+                        delivery.status = _delivery_rejection_status(str(exc.detail))
+                        delivery.error_message = str(exc.detail)
                     rejection = exc
                 else:
                     run_id = run.id if run else None
+                    if delivery is not None and delivery.status == "processed":
+                        delivery.status = "queued" if run_id else "ignored"
                 response = (
                     {"status": "queued", "run_id": run_id} if run_id else {"status": "ignored"}
                 )
         else:
+            delivery = await s.get(WebhookDelivery, delivery_id)
+            if delivery is not None:
+                delivery.status = "ignored"
             response = {"status": "ignored"}
     if rejection:
         raise rejection
