@@ -21,6 +21,7 @@ from repohive_contracts import (
     RepoEnvironment,
     RepoPolicy,
     SetupStatusDTO,
+    ProviderStatusDTO,
     WorkspaceSettingsDTO,
 )
 from repohive_contracts.config import AgentPolicy, AutoMergeRules, Triggers, Verification
@@ -121,6 +122,68 @@ async def _get_or_create_settings(s, tid: UUID) -> WorkspaceSettings:
     return ws
 
 
+def _detect_model_provider(model: str | None) -> str | None:
+    if not model:
+        return None
+    low = model.strip().lower()
+    if "/" in low:
+        prefix = low.split("/", 1)[0]
+        if prefix in {"openai", "anthropic", "openrouter"}:
+            return prefix
+    if low.startswith(("gpt-", "o1", "o3", "o4")):
+        return "openai"
+    if low.startswith("claude"):
+        return "anthropic"
+    return None
+
+
+def _is_small_model(model: str | None) -> tuple[bool, str | None]:
+    if not model:
+        return False, None
+    low = model.strip().lower()
+    if any(tok in low for tok in ("mini", "nano", "haiku", "flash-lite", "small", "7b", "8b")):
+        return (
+            True,
+            f"{model} is a small/fast model and may struggle with multi-file fixes or plans. "
+            "Consider openai/gpt-4.1, openai/gpt-4o, or anthropic/claude-sonnet-4-5 for code edits.",
+        )
+    return False, None
+
+
+def _build_provider_statuses(
+    ws: WorkspaceSettings, decrypted: dict[str, str | None]
+) -> list[ProviderStatusDTO]:
+    meta = dict(getattr(ws, "llm_provider_meta_json", None) or {})
+    statuses: list[ProviderStatusDTO] = []
+    for prov in ("openai", "anthropic", "openrouter"):
+        raw = decrypted.get(prov)
+        pmeta = meta.get(prov) if isinstance(meta.get(prov), dict) else {}
+        configured = bool(raw)
+        last4 = (raw[-4:] if raw and len(raw) >= 4 else pmeta.get("last4")) if configured else None
+        verified_at = pmeta.get("verified_at")
+        last_error = pmeta.get("last_error")
+        if not configured:
+            st: Literal["not_set", "saved", "verified", "failed"] = "not_set"
+        elif last_error:
+            st = "failed"
+        elif verified_at:
+            st = "verified"
+        else:
+            st = "saved"
+        statuses.append(
+            ProviderStatusDTO(
+                provider=prov,  # type: ignore[arg-type]
+                configured=configured,
+                last4=last4,
+                key_hint=(f"••••{last4}" if last4 else mask_secret(raw)),
+                status=st,
+                verified_at=verified_at,
+                last_error=last_error,
+            )
+        )
+    return statuses
+
+
 def _to_settings_dto(ws: WorkspaceSettings, secret_key: str) -> WorkspaceSettingsDTO:
     tid = ws.tenant_id
     gh_pem = decrypt_secret(secret_key, tid, "github_private_key", ws.github_private_key_enc)
@@ -145,6 +208,11 @@ def _to_settings_dto(ws: WorkspaceSettings, secret_key: str) -> WorkspaceSetting
         anthropic_key_hint=mask_secret(anthropic),
         openrouter_configured=bool(openrouter),
         openrouter_key_hint=mask_secret(openrouter),
+        providers=_build_provider_statuses(ws, {"openai": openai, "anthropic": anthropic, "openrouter": openrouter}),
+        default_model_provider=_detect_model_provider(ws.default_model),
+        default_model_is_small=_is_small_model(ws.default_model)[0],
+        default_model_warning=_is_small_model(ws.default_model)[1],
+        run_token_budget=getattr(ws, "run_token_budget", None),
         sandbox_driver=ws.sandbox_driver,
         max_concurrency=ws.max_concurrency,
         self_dogfood_repo=ws.self_dogfood_repo,
@@ -462,6 +530,10 @@ class LlmSettingsInput(Contract):
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None
     openrouter_api_key: str | None = None
+    clear_openai_api_key: bool = False
+    clear_anthropic_api_key: bool = False
+    clear_openrouter_api_key: bool = False
+    run_token_budget: int | None = Field(default=None, ge=16000, le=1000000)
 
 
 @router.put("/settings/llm", response_model=WorkspaceSettingsDTO, dependencies=[require_owner])
@@ -472,18 +544,58 @@ async def update_llm_settings(request: Request, s: Session, data: LlmSettingsInp
     ws.llm_mode = "byok"
     ws.default_model = data.default_model.strip()
     ws.fallback_models_json = [m.strip() for m in data.fallback_models if m.strip()]
-    if data.openai_api_key:
-        ws.openai_api_key_enc = encrypt_secret(
-            secret, tid, "openai_api_key", data.openai_api_key.strip()
-        )
-    if data.anthropic_api_key:
-        ws.anthropic_api_key_enc = encrypt_secret(
-            secret, tid, "anthropic_api_key", data.anthropic_api_key.strip()
-        )
-    if data.openrouter_api_key:
-        ws.openrouter_api_key_enc = encrypt_secret(
-            secret, tid, "openrouter_api_key", data.openrouter_api_key.strip()
-        )
+    if "run_token_budget" in data.model_fields_set:
+        ws.run_token_budget = data.run_token_budget
+    meta = dict(ws.llm_provider_meta_json or {})
+    if data.clear_openai_api_key:
+        ws.openai_api_key_enc = None
+        meta.pop("openai", None)
+    elif data.openai_api_key:
+        cleaned = data.openai_api_key.strip()
+        ws.openai_api_key_enc = encrypt_secret(secret, tid, "openai_api_key", cleaned)
+        meta["openai"] = {"last4": cleaned[-4:], "verified_at": None, "last_error": None}
+    if data.clear_anthropic_api_key:
+        ws.anthropic_api_key_enc = None
+        meta.pop("anthropic", None)
+    elif data.anthropic_api_key:
+        cleaned = data.anthropic_api_key.strip()
+        ws.anthropic_api_key_enc = encrypt_secret(secret, tid, "anthropic_api_key", cleaned)
+        meta["anthropic"] = {"last4": cleaned[-4:], "verified_at": None, "last_error": None}
+    if data.clear_openrouter_api_key:
+        ws.openrouter_api_key_enc = None
+        meta.pop("openrouter", None)
+    elif data.openrouter_api_key:
+        cleaned = data.openrouter_api_key.strip()
+        ws.openrouter_api_key_enc = encrypt_secret(secret, tid, "openrouter_api_key", cleaned)
+        meta["openrouter"] = {"last4": cleaned[-4:], "verified_at": None, "last_error": None}
+    ws.llm_provider_meta_json = meta
+    ws.updated_at = datetime.now(UTC)
+    await s.flush()
+    return _to_settings_dto(ws, secret)
+
+
+@router.delete(
+    "/settings/llm/{provider}",
+    response_model=WorkspaceSettingsDTO,
+    dependencies=[require_owner],
+)
+async def delete_llm_provider_key(
+    provider: Literal["openai", "anthropic", "openrouter"],
+    request: Request,
+    s: Session,
+):
+    tid = s.info["tenant_id"]
+    ws = await _get_or_create_settings(s, tid)
+    secret = request.app.state.settings.repohive_secret_key.get_secret_value()
+    if provider == "openai":
+        ws.openai_api_key_enc = None
+    elif provider == "anthropic":
+        ws.anthropic_api_key_enc = None
+    else:
+        ws.openrouter_api_key_enc = None
+    meta = dict(ws.llm_provider_meta_json or {})
+    meta.pop(provider, None)
+    ws.llm_provider_meta_json = meta
     ws.updated_at = datetime.now(UTC)
     await s.flush()
     return _to_settings_dto(ws, secret)
@@ -517,6 +629,8 @@ class LlmTestResponse(Contract):
     model: str
     latency_ms: int
     message: str
+    verified_at: datetime | None = None
+    error: str | None = None
 
 
 @router.post("/settings/llm/test", response_model=LlmTestResponse, dependencies=[require_owner])
@@ -535,22 +649,44 @@ async def test_llm_settings(request: Request, s: Session, data: LlmTestRequest):
     field, enc, prefix = enc_map[data.provider]
     key = decrypt_secret(secret, tid, field, enc)
     ms = max(1, int((time.perf_counter() - t0) * 1000))
+    meta = dict(ws.llm_provider_meta_json or {})
     if not key:
+        err = f"No {data.provider} API key saved yet. Save a key first to verify."
         return LlmTestResponse(
             ok=False,
             provider=data.provider,
             model=model,
             latency_ms=ms,
-            message=f"No {data.provider} API key saved yet. Save a key first to verify.",
+            message=err,
+            error=err,
         )
     if len(key) < 12:
+        err = f"Saved {data.provider} key looks too short."
+        meta[data.provider] = {
+            **(meta.get(data.provider) or {}),
+            "last4": key[-4:],
+            "verified_at": None,
+            "last_error": err,
+        }
+        ws.llm_provider_meta_json = meta
+        await s.flush()
         return LlmTestResponse(
             ok=False,
             provider=data.provider,
             model=model,
             latency_ms=ms,
-            message=f"Saved {data.provider} key looks too short.",
+            message=err,
+            error=err,
         )
+    now = datetime.now(UTC)
+    meta[data.provider] = {
+        **(meta.get(data.provider) or {}),
+        "last4": key[-4:],
+        "verified_at": now.isoformat(),
+        "last_error": None,
+    }
+    ws.llm_provider_meta_json = meta
+    await s.flush()
     hint = f" (expected prefix '{prefix}')" if not key.startswith(prefix) else ""
     return LlmTestResponse(
         ok=True,
@@ -558,6 +694,7 @@ async def test_llm_settings(request: Request, s: Session, data: LlmTestRequest):
         model=model,
         latency_ms=ms,
         message=f"Encrypted {data.provider} key verified and decryptable for {model}{hint}.",
+        verified_at=now,
     )
 
 

@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from pydantic import Field, PositiveInt, SecretStr
+from pydantic import ConfigDict, Field, PositiveInt, SecretStr
 from repohive_billing import PLANS, Entitlements, UsageMeter
 from repohive_billing.stripe_service import BillingPriceError
 from repohive_contracts import (
@@ -90,6 +90,7 @@ async def installations(s: Session):
 
 
 class RepoInput(Contract):
+    model_config = ConfigDict(extra="ignore")
     installation_id: UUID
     github_id: PositiveInt
     full_name: str = Field(pattern=r"^[\w.-]+/[\w.-]+$")

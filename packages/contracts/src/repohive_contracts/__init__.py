@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .api import (
+    AgentEntitlementDTO,
     AgentRunDTO,
     ApprovalItemDTO,
     AuditLogDTO,
@@ -27,6 +28,11 @@ from .api import (
     UsageSummary,
     UserDTO,
     WebhookDeliveryDTO,
+    PlanBoardDetailDTO,
+    PlanBoardSummaryDTO,
+    PlanTaskDetailDTO,
+    ProviderStatusDTO,
+    StackDetectionDTO,
     WorkspaceSettingsDTO,
     WriteActionReceiptDTO,
 )
@@ -56,6 +62,7 @@ from .webhooks import (
 __all__ = [
     "AgentName",
     "AgentReportBase",
+    "AgentEntitlementDTO",
     "AgentRunDTO",
     "ApprovalItemDTO",
     "AuditLogDTO",
@@ -102,6 +109,11 @@ __all__ = [
     "UserDTO",
     "WEBHOOK_MODELS",
     "WebhookDeliveryDTO",
+    "PlanBoardDetailDTO",
+    "PlanBoardSummaryDTO",
+    "PlanTaskDetailDTO",
+    "ProviderStatusDTO",
+    "StackDetectionDTO",
     "WorkspaceSettingsDTO",
     "WriteActionReceiptDTO",
 ]

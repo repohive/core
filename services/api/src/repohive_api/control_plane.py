@@ -22,6 +22,7 @@ from repohive_billing import (
 )
 from repohive_billing.repository_quota import enabled_repository_count
 from repohive_contracts import (
+    AgentEntitlementDTO,
     AgentName,
     ApprovalItemDTO,
     AuditLogDTO,
@@ -483,6 +484,27 @@ async def get_entitlements(request: Request, s: Session):
     limits = PLAN_LIMITS[tenant.plan]
     usage_summary = await UsageMeter(s).monthly_summary(datetime.now(UTC))
     repos_count = await enabled_repository_count(s)
+    plan_build_feat = resolved.get("plan_and_build")
+    agents_ent: dict[str, AgentEntitlementDTO] = {}
+    for ag in ("triage", "fix", "review", "rebase", "bump_deps", "plan", "build"):
+        if ag in ("plan", "build") and plan_build_feat is not None:
+            agents_ent[ag] = AgentEntitlementDTO(
+                agent=ag,  # type: ignore[arg-type]
+                allowed=plan_build_feat.allowed,
+                required_plan=plan_build_feat.required_plan,
+                feature_key="plan_and_build",
+                reason=None
+                if plan_build_feat.allowed
+                else (plan_build_feat.reason or "Plan & Build requires the Team plan or higher."),
+            )
+        else:
+            agents_ent[ag] = AgentEntitlementDTO(
+                agent=ag,  # type: ignore[arg-type]
+                allowed=True,
+                required_plan=None,
+                feature_key=None,
+                reason=None,
+            )
     return EntitlementsResponseDTO(
         tenant_id=tenant.id,
         plan=tenant.plan,
@@ -496,6 +518,7 @@ async def get_entitlements(request: Request, s: Session):
         },
         features=resolved,
         feature_list=list(resolved.values()),
+        agents=agents_ent,
         usage={
             "repos_count": repos_count,
             "sandbox_seconds": float(usage_summary.sandbox_seconds),
@@ -653,7 +676,7 @@ async def _collect_logs(
         ).all()
         for step in steps:
             run = run_map[step.run_id]
-            ts = run.started_at or datetime.now(UTC)
+            ts = getattr(step, "created_at", None) or run.started_at or datetime.now(UTC)
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=UTC)
             if ts < cutoff:
@@ -661,13 +684,18 @@ async def _collect_logs(
             out = step.output or {}
             msg = str(
                 out.get("message")
+                or out.get("error")
                 or out.get("summary")
                 or f"Step {step.seq} ({step.kind}) executed"
             )
+            step_failed = (
+                out.get("exit_code", 0) != 0
+                or bool(out.get("error"))
+                or out.get("status") == "failed"
+            )
+            step_warn = bool(out.get("canceled")) or out.get("status") in {"warn", "skipped"}
             lvl: Literal["INFO", "WARN", "ERROR"] = (
-                "ERROR"
-                if run.status == RunStatus.FAILED or out.get("exit_code", 0) != 0
-                else ("WARN" if run.status == RunStatus.CANCELED else "INFO")
+                "ERROR" if step_failed else ("WARN" if step_warn else "INFO")
             )
             src: Literal["run", "sandbox", "step", "control"] = (
                 "sandbox" if step.kind.startswith("sandbox") else "step"
@@ -1733,7 +1761,7 @@ async def _perform_github_rollback(
 CONSOLE_DECISION = "console_decision"
 CONSOLE_DECISION_NOTE = "console_decision_note"
 CONSOLE_APPROVER = "console_approver"
-_APPROVAL_STEPS = (JournalSeq.BASE_POLICY, JournalSeq.VERIFY, JournalSeq.WRITE)
+_APPROVAL_STEPS = (JournalSeq.BASE_POLICY, JournalSeq.PROPOSAL, JournalSeq.VERIFY, JournalSeq.WRITE)
 
 
 async def _approval_steps(s: Session, run_ids: list[UUID]) -> dict[UUID, dict[int, RunStep]]:
@@ -1774,12 +1802,45 @@ def _recorded_decision(
     return recorded if recorded in {"approved", "rejected"} else None
 
 
+def _small_model_warning_text(model: str | None) -> str | None:
+    if not model:
+        return None
+    low = model.lower()
+    if any(tok in low for tok in ("mini", "nano", "haiku", "flash-lite", "small", "7b", "8b")):
+        return (
+            f"This run used a small model ({model}), which may produce lower-quality patches. "
+            "Review the diff carefully or switch to a stronger model in LLM Settings."
+        )
+    return None
+
+
 def _approval_item(
     run: AgentRun,
     repo_full_name: str,
     rep: dict[str, Any],
     decision: Literal["pending", "approved", "rejected"],
+    steps: dict[int, RunStep] | None = None,
 ) -> ApprovalItemDTO:
+    steps = steps or {}
+    proposal_step = steps.get(JournalSeq.PROPOSAL)
+    proposal_out = proposal_step.output if proposal_step and isinstance(proposal_step.output, dict) else {}
+    proposal_rep = proposal_out.get("report") if isinstance(proposal_out.get("report"), dict) else {}
+    patch = rep.get("patch") or proposal_rep.get("patch") or proposal_out.get("patch")
+    files_changed = rep.get("files_changed") or proposal_rep.get("files_changed") or list((proposal_out.get("changes") or {}).keys())
+    if not isinstance(files_changed, list):
+        files_changed = []
+    policy_step = steps.get(JournalSeq.BASE_POLICY)
+    policy_out = policy_step.output if policy_step and isinstance(policy_step.output, dict) else {}
+    decision_note = rep.get("decision_note") or policy_out.get(CONSOLE_DECISION_NOTE)
+    model_used = getattr(run, "model", None) or proposal_out.get("model") or rep.get("model")
+    diff_summary = rep.get("diff_summary")
+    if not diff_summary:
+        if files_changed:
+            diff_summary = f"{len(files_changed)} file(s) changed: {', '.join(str(f) for f in files_changed[:5])}"
+        elif patch:
+            diff_summary = f"Patch ready ({len(str(patch).splitlines())} diff lines)"
+        else:
+            diff_summary = "Verified diff ready for GitHub write gate"
     verification = rep.get("verification")
     checks = rep.get("checks")
     if not checks and isinstance(verification, str):
@@ -1793,16 +1854,24 @@ def _approval_item(
         status=run.status,
         base_sha=run.base_sha,
         summary=str(rep.get("summary") or f"{run.agent} run awaiting approval"),
-        diff_summary=str(rep.get("diff_summary") or "Verified diff ready for GitHub write gate"),
+        diff_summary=str(diff_summary),
         verify_passed=bool(rep.get("verify_passed", verification in {None, "passed", "skipped"})),
         checks=list(checks or []),
         created_at=run.started_at or datetime.now(UTC),
         decision=decision,
+        patch=str(patch) if isinstance(patch, str) and patch else None,
+        files_changed=[str(f) for f in files_changed],
+        model=str(model_used) if model_used else None,
+        small_model_warning=_small_model_warning_text(str(model_used) if model_used else None),
+        decision_note=str(decision_note) if decision_note else None,
     )
 
 
 @router.get("/approvals", response_model=list[ApprovalItemDTO])
-async def list_approvals(s: Session):
+async def list_approvals(
+    s: Session,
+    status: Literal["pending", "decided", "all"] = Query(default="all"),
+):
     repos_map = {r.id: r.full_name for r in (await s.scalars(scoped(s, Repository))).all()}
     runs = (
         await s.scalars(
@@ -1818,12 +1887,18 @@ async def list_approvals(s: Session):
         demo_pending = bool(rep.get("awaiting_approval")) or rep.get("decision") == "pending"
         if recorded is None and not demo_pending and not _gate_waiting(run, steps):
             continue
+        item_decision: Literal["pending", "approved", "rejected"] = recorded or "pending"
+        if status == "pending" and item_decision != "pending":
+            continue
+        if status == "decided" and item_decision == "pending":
+            continue
         items.append(
             _approval_item(
                 run,
                 repos_map.get(run.repo_id, str(run.repo_id)),
                 rep,
-                recorded or "pending",
+                item_decision,
+                steps,
             )
         )
     return items
@@ -1882,7 +1957,7 @@ async def decide_approval(
     # whose bot paused for approval must be able to approve or reject it.
     run = await s.scalar(scoped(s, AgentRun).where(AgentRun.id == run_id).with_for_update())
     if run is None:
-        raise HTTPException(404, "AgentRun not found")
+        raise HTTPException(404, "Run not found")
     repo = await lookup(s, Repository, run.repo_id)
     rep = dict(run.report) if isinstance(run.report, dict) else {}
     steps = (await _approval_steps(s, [run.id])).get(run.id, {})
@@ -1982,7 +2057,7 @@ async def decide_approval(
         s,
         actor_user_id=uid,
         actor_email=email,
-        action=f"approval.{data.decision}d",
+        action=f"approval.{decision}",
         resource_type="agent_run",
         resource_id=str(run.id),
         summary=f"{verb} {run.agent} run on {repo.full_name}",
@@ -1995,4 +2070,4 @@ async def decide_approval(
         },
     )
     await s.flush()
-    return _approval_item(run, repo.full_name, rep, decision)
+    return _approval_item(run, repo.full_name, rep, decision, steps)

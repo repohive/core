@@ -137,11 +137,18 @@ async def test_cookie_session_projection_is_minimal_and_private(tmp_path, monkey
 
         client.cookies.clear()
         assert (await client.get("/api/v1/auth/me", headers=bearer)).status_code == 200
+        # OF-67: tolerate duplicate cookies (prefer the valid one)
+        for dup_headers in [
+            {"Cookie": f"{cookie}; {cookie}"},
+            {"Cookie": f"repohive_session=; {cookie}"},
+            {"Cookie": f"repohive_session=rs_{'0' * 32}_{'a' * 43}; {cookie}"},
+        ]:
+            dup_ok = await client.get(path, headers=dup_headers)
+            assert dup_ok.status_code == 200
+
         for headers in [
             bearer,
             {**bearer, "Cookie": cookie},
-            {"Cookie": f"{cookie}; {cookie}"},
-            {"Cookie": f"repohive_session=; {cookie}"},
             {"Cookie": f"theme={'x' * 8200}; {cookie}"},
             {"Cookie": "repohive_session=invalid"},
             {"Cookie": cookie.replace(UUID(tid).hex, "1" * 32)},

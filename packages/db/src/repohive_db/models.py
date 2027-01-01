@@ -77,6 +77,12 @@ class Repository(Scoped, Base):
     enabled: Mapped[bool] = mapped_column(default=False)
     paused: Mapped[bool] = mapped_column(default=False)
     paused_reason: Mapped[str | None] = mapped_column(default=None)
+    activation_status: Mapped[str] = mapped_column(default="not_activated")
+    activation_checked_at: Mapped[datetime | None] = mapped_column(default=None)
+    activation_pr_url: Mapped[str | None] = mapped_column(default=None)
+    activation_error: Mapped[str | None] = mapped_column(Text, default=None)
+    deployed_agents_json: Mapped[Document | None] = mapped_column(JsonType, default=None)
+    policy_summary_json: Mapped[Document | None] = mapped_column(JsonType, default=None)
     __table_args__ = (
         tenant_fk("installation_id", "github_installations"),
         UniqueConstraint("tenant_id", "github_id"),
@@ -97,7 +103,11 @@ class PlanBoard(Scoped, Base):
     __tablename__ = "plan_boards"
     repo_id: Mapped[UUID]
     issue_number: Mapped[int]
+    issue_title: Mapped[str | None] = mapped_column(default=None)
+    plan_run_id: Mapped[UUID | None] = mapped_column(default=None)
+    auto_run_next: Mapped[bool] = mapped_column(default=False)
     status: Mapped[str] = mapped_column(default="pending_approval")
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     __table_args__ = (
         tenant_fk("repo_id", "repositories"),
         UniqueConstraint("repo_id", "issue_number"),
@@ -111,9 +121,13 @@ class PlanItem(Scoped, Base):
     key: Mapped[str]
     position: Mapped[int]
     title: Mapped[str]
+    description: Mapped[str | None] = mapped_column(Text, default=None)
     file_scope: Mapped[list[str]] = mapped_column(JsonType)
     depends_on: Mapped[list[str]] = mapped_column(JsonType)
     status: Mapped[str] = mapped_column(default="pending")
+    pr_number: Mapped[int | None] = mapped_column(default=None)
+    pr_url: Mapped[str | None] = mapped_column(default=None)
+    pr_merged: Mapped[bool] = mapped_column(default=False)
     __table_args__ = (
         tenant_fk("board_id", "plan_boards"),
         UniqueConstraint("tenant_id", "id"),
@@ -128,6 +142,7 @@ class WebhookDelivery(Scoped, Base):
     event: Mapped[str]
     repo_full_name: Mapped[str | None] = mapped_column(default=None)
     status: Mapped[str] = mapped_column(default="processed")
+    error_message: Mapped[str | None] = mapped_column(Text, default=None)
     payload_json: Mapped[Document | None] = mapped_column(JsonType, default=None)
     replayed_count: Mapped[int] = mapped_column(default=0)
     received_at: Mapped[datetime] = mapped_column(server_default=func.now())
@@ -145,6 +160,10 @@ class AgentRun(Scoped, Base):
     base_sha: Mapped[str]
     status: Mapped[RunStatus] = mapped_column(default=RunStatus.QUEUED)
     report: Mapped[Document | None] = mapped_column(JsonType, nullable=True)
+    error_class: Mapped[str | None] = mapped_column(default=None)
+    error_message: Mapped[str | None] = mapped_column(Text, default=None)
+    pr_url: Mapped[str | None] = mapped_column(default=None)
+    model: Mapped[str | None] = mapped_column(default=None)
     queued_at: Mapped[datetime | None]
     started_at: Mapped[datetime | None]
     finished_at: Mapped[datetime | None]
@@ -166,6 +185,7 @@ class RunStep(Scoped, Base):
     input: Mapped[Document] = mapped_column(JsonType)
     output: Mapped[Document | None] = mapped_column(JsonType, nullable=True)
     cost_tokens: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     __table_args__ = (tenant_fk("run_id", "agent_runs"), UniqueConstraint("run_id", "seq"))
 
 
@@ -234,6 +254,8 @@ class WorkspaceSettings(Base):
     openai_api_key_enc: Mapped[str | None]
     anthropic_api_key_enc: Mapped[str | None]
     openrouter_api_key_enc: Mapped[str | None]
+    llm_provider_meta_json: Mapped[Document | None] = mapped_column(JsonType, default=None)
+    run_token_budget: Mapped[int | None] = mapped_column(default=None)
     sandbox_driver: Mapped[str] = mapped_column(default="docker")
     max_concurrency: Mapped[int] = mapped_column(default=4)
     self_dogfood_repo: Mapped[str | None]
@@ -531,3 +553,14 @@ class GithubInstallationRoute(Base):
     tenant_id: Mapped[UUID] = mapped_column(
         ForeignKey("tenants.id", ondelete="CASCADE"), index=True
     )
+
+
+class EmailVerificationToken(Identity, Base):
+    __tablename__ = "email_verification_tokens"
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    token_hash: Mapped[str] = mapped_column(unique=True, index=True)
+    expires_at: Mapped[datetime]
+    used_at: Mapped[datetime | None] = mapped_column(default=None)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())

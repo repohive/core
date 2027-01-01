@@ -28,6 +28,7 @@ class InstallationSummaryDTO(Contract):
     github_id: int
     account_login: str
     suspended_at: datetime | None = None
+    configure_url: str | None = None
 
 
 class InstallationDTO(InstallationSummaryDTO):
@@ -46,6 +47,13 @@ class RepositoryDTO(Contract):
     enabled: bool
     paused: bool = False
     paused_reason: str | None = None
+    activation_status: str = "not_activated"
+    activation_checked_at: datetime | None = None
+    activation_pr_url: str | None = None
+    activation_error: str | None = None
+    deployed_agents: dict[str, bool] = {}
+    gated_agents_enabled: list[str] = []
+    policy_summary: dict[str, Any] | None = None
 
 
 class AgentRunDTO(Contract):
@@ -59,6 +67,10 @@ class AgentRunDTO(Contract):
     base_sha: str
     status: RunStatus
     report: dict[str, Any] | None
+    error_class: str | None = None
+    error_message: str | None = None
+    pr_url: str | None = None
+    model: str | None = None
     started_at: datetime | None
     finished_at: datetime | None
 
@@ -104,6 +116,8 @@ class UserDTO(Contract):
     name: str
     github_login: str | None = None
     avatar_url: str | None = None
+    email_verified: bool = False
+    email_verified_at: datetime | None = None
     created_at: datetime
 
 
@@ -152,6 +166,16 @@ class AuthResponseDTO(Contract):
     onboarding: SetupStatusDTO
 
 
+class ProviderStatusDTO(Contract):
+    provider: Literal["openai", "anthropic", "openrouter"]
+    configured: bool = False
+    last4: str | None = None
+    key_hint: str | None = None
+    status: Literal["not_set", "saved", "verified", "failed"] = "not_set"
+    verified_at: datetime | None = None
+    last_error: str | None = None
+
+
 class WorkspaceSettingsDTO(Contract):
     tenant_id: UUID
     github_app_id: str | None = None
@@ -169,6 +193,11 @@ class WorkspaceSettingsDTO(Contract):
     anthropic_key_hint: str | None = None
     openrouter_configured: bool = False
     openrouter_key_hint: str | None = None
+    providers: list[ProviderStatusDTO] = []
+    default_model_provider: str | None = None
+    default_model_is_small: bool = False
+    default_model_warning: str | None = None
+    run_token_budget: int | None = None
     sandbox_driver: str = "docker"
     max_concurrency: int = 4
     self_dogfood_repo: str | None = None
@@ -195,6 +224,7 @@ class DeployBotsResponseDTO(Contract):
     policy: dict[str, Any]
     environment: dict[str, Any]
     files: list[GeneratedFileDTO]
+    gated_agents: list[str] = []
     message: str
 
 
@@ -220,6 +250,14 @@ class ResolvedFeatureDTO(Contract):
     upgrade_url: str = "/dashboard/billing"
 
 
+class AgentEntitlementDTO(Contract):
+    agent: AgentName
+    allowed: bool
+    required_plan: str | None = None
+    feature_key: str | None = None
+    reason: str | None = None
+
+
 class EntitlementsResponseDTO(Contract):
     tenant_id: UUID
     plan: Plan
@@ -228,6 +266,7 @@ class EntitlementsResponseDTO(Contract):
     limits: dict[str, int]
     features: dict[str, ResolvedFeatureDTO]
     feature_list: list[ResolvedFeatureDTO]
+    agents: dict[str, AgentEntitlementDTO] = {}
     usage: dict[str, Any]
 
 
@@ -268,6 +307,7 @@ class WebhookDeliveryDTO(Contract):
     event: str
     repo_full_name: str | None = None
     status: str = "processed"
+    error_message: str | None = None
     payload_json: dict[str, Any] | None = None
     replayed_count: int = 0
     received_at: datetime
@@ -326,3 +366,66 @@ class ApprovalItemDTO(Contract):
     checks: list[str]
     created_at: datetime
     decision: Literal["pending", "approved", "rejected"]
+    patch: str | None = None
+    files_changed: list[str] = []
+    model: str | None = None
+    small_model_warning: str | None = None
+    decision_note: str | None = None
+
+
+class StackDetectionDTO(Contract):
+    repo_id: UUID
+    full_name: str
+    stack: str
+    base_image: str
+    setup_commands: list[str] = []
+    verify_setup: str | None = None
+    verify_commands: list[str] = []
+    network_allowlist: list[str] = []
+    has_dependencies: bool = False
+    has_lockfile: bool = False
+    detected_files: list[str] = []
+    reasons: list[str] = []
+
+
+class PlanTaskDetailDTO(Contract):
+    id: UUID
+    board_id: UUID
+    repo_id: UUID
+    issue_number: int
+    key: str
+    position: int = 0
+    title: str
+    description: str | None = None
+    file_scope: list[str] = []
+    depends_on: list[str] = []
+    status: str
+    ready_to_build: bool = False
+    blocked_by: list[str] = []
+    latest_run_id: UUID | None = None
+    latest_run_status: str | None = None
+    pr_number: int | None = None
+    pr_url: str | None = None
+    pr_merged: bool = False
+    can_mark_done: bool = False
+
+
+class PlanBoardSummaryDTO(Contract):
+    id: UUID
+    repo_id: UUID
+    repo_full_name: str
+    issue_number: int
+    issue_title: str | None = None
+    issue_url: str
+    plan_run_id: UUID | None = None
+    status: str
+    auto_run_next: bool = False
+    total_tasks: int = 0
+    approved_tasks: int = 0
+    done_tasks: int = 0
+    in_progress_tasks: int = 0
+    created_at: datetime | None = None
+
+
+class PlanBoardDetailDTO(PlanBoardSummaryDTO):
+    tasks: list[PlanTaskDetailDTO] = []

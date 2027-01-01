@@ -233,6 +233,7 @@ def create_app(settings: ApiSettings | None = None, deps: ApiDependencies | None
     app.include_router(setup_routes.public)
     app.include_router(control_plane.router)
     app.include_router(mobile_push.router)
+    app.include_router(team.public_router)
     app.include_router(team.router)
     app.include_router(alerts.router)
     app.include_router(schedules.router)

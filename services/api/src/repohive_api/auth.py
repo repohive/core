@@ -29,6 +29,7 @@ from repohive_contracts import (
 from repohive_contracts.api import InstallationSummaryDTO
 from repohive_contracts.core import Contract
 from repohive_db import (
+    EmailVerificationToken,
     GithubInstallation,
     PasswordResetToken,
     ProviderKey,
@@ -45,7 +46,7 @@ from repohive_db.github_app import github_app_credentials
 from sqlalchemy import delete, func, select
 
 from .control_plane import seed_dev_workspace_data
-from .runtime import authenticate, is_superadmin, resolve_user_session
+from .runtime import authenticate, extract_session_cookies, is_superadmin, resolve_user_session
 from .security import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_DAYS,
@@ -69,17 +70,66 @@ def _slugify(value: str) -> str:
     return (cleaned[:32] or "workspace") + "-" + secrets.token_hex(3)
 
 
+def _user_dto(user: User) -> UserDTO:
+    return UserDTO(
+        id=user.id,
+        email=user.email,
+        name=user.name,
+        github_login=user.github_login,
+        avatar_url=user.avatar_url,
+        email_verified=user.email_verified_at is not None,
+        email_verified_at=user.email_verified_at,
+        created_at=user.created_at,
+    )
+
+
+def _cookie_secure(settings: ApiSettings) -> bool:
+    return bool(settings.auth_cookie_domain) or settings.dashboard_url.startswith("https://")
+
+
 def _set_session_cookie(response: Response, token: str, settings: ApiSettings) -> None:
+    secure = _cookie_secure(settings)
+    if settings.auth_cookie_domain:
+        # Expire any stale host-only cookie so browsers never send duplicate repohive_session cookies.
+        response.delete_cookie(
+            key=SESSION_COOKIE_NAME,
+            path="/",
+            domain=None,
+            secure=secure,
+            httponly=True,
+            samesite="lax",
+        )
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
         samesite="lax",
-        secure=bool(settings.auth_cookie_domain) or settings.dashboard_url.startswith("https://"),
+        secure=secure,
         domain=settings.auth_cookie_domain or None,
         max_age=SESSION_TTL_DAYS * 86400,
         path="/",
     )
+
+
+def _clear_session_cookies(response: Response, settings: ApiSettings) -> None:
+    secure = _cookie_secure(settings)
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        domain=None,
+        secure=secure,
+        httponly=True,
+        samesite="lax",
+    )
+    if settings.auth_cookie_domain:
+        response.delete_cookie(
+            key=SESSION_COOKIE_NAME,
+            path="/",
+            domain=settings.auth_cookie_domain,
+            secure=secure,
+            httponly=True,
+            samesite="lax",
+        )
 
 
 async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
@@ -224,7 +274,16 @@ async def compute_setup_status(s, settings: ApiSettings) -> SetupStatusDTO:
         api_public_url=settings.api_public_url,
         cloud_github_app_configured=server.configured,
         github_install_url=install_url,
-        github_installations=[InstallationSummaryDTO.model_validate(i) for i in installations],
+        github_installations=[
+            InstallationSummaryDTO(
+                id=i.id,
+                github_id=i.github_id,
+                account_login=i.account_login,
+                suspended_at=i.suspended_at,
+                configure_url=f"https://github.com/settings/installations/{i.github_id}",
+            )
+            for i in installations
+        ],
         connected_repo_count=repos_total,
         github_connected=github_connected,
         github_app_slug=github_app_slug,
@@ -368,10 +427,11 @@ async def signup(request: Request, response: Response, data: SignupInput):
             await seed_dev_workspace_data(s, actor_email=email)
         onboarding = await compute_setup_status(s, settings)
 
+    await _issue_and_send_verification(db, settings, user.id, email)
     _set_session_cookie(response, token, settings)
     return AuthResponseDTO(
         is_admin=is_superadmin(user, settings),
-        user=UserDTO.model_validate(user),
+        user=_user_dto(user),
         tenant=TenantDTO.model_validate(tenant),
         role="owner",
         access_token=token,
@@ -426,7 +486,7 @@ async def login(request: Request, response: Response, data: LoginInput):
     _set_session_cookie(response, token, settings)
     return AuthResponseDTO(
         is_admin=is_superadmin(user, settings),
-        user=UserDTO.model_validate(user),
+        user=_user_dto(user),
         tenant=TenantDTO.model_validate(tenant),
         role=role,
         access_token=token,
@@ -440,12 +500,14 @@ class LogoutResponse(Contract):
 
 @router.post("/logout", response_model=LogoutResponse)
 async def logout(request: Request, response: Response):
-    raw_token = request.cookies.get(SESSION_COOKIE_NAME)
+    tokens = extract_session_cookies(request)
     auth_header = request.headers.get("authorization", "")
-    if not raw_token and auth_header.lower().startswith("bearer "):
-        raw_token = auth_header[7:].strip()
+    if auth_header.lower().startswith("bearer "):
+        bearer = auth_header[7:].strip()
+        if bearer and bearer not in tokens:
+            tokens.append(bearer)
 
-    if raw_token:
+    for raw_token in tokens:
         tid = parse_session_tenant(raw_token)
         if tid is not None:
             async with request.app.state.db.tenant_session(tid) as s:
@@ -457,14 +519,7 @@ async def logout(request: Request, response: Response):
                 )
 
     settings = request.app.state.settings
-    response.delete_cookie(
-        key=SESSION_COOKIE_NAME,
-        path="/",
-        domain=settings.auth_cookie_domain or None,
-        secure=bool(settings.auth_cookie_domain) or settings.dashboard_url.startswith("https://"),
-        httponly=True,
-        samesite="lax",
-    )
+    _clear_session_cookies(response, settings)
     return LogoutResponse(status="logged_out")
 
 
@@ -506,15 +561,29 @@ async def workspace_session(
     # A navigation check requires one user cookie. Do not fall back to dev
     # authentication, a service bearer or any caller-supplied identity.
     headers = {"Cache-Control": "private, no-store", "Vary": "Cookie, Authorization"}
-    if (
-        "authorization" in request.headers
-        or not token
-        or not _single_session_cookie(request, token)
-        or not await resolve_user_session(request, token)
-        or not request.state.user_id.int
-        or not request.state.tenant_id.int
-    ):
+    raw_cookie = ";".join(request.headers.getlist("cookie"))
+    if "authorization" in request.headers or len(raw_cookie) > 8192 or any(c in raw_cookie for c in "\r\n"):
         raise HTTPException(401, "A valid workspace session is required", headers=headers)
+    candidates = extract_session_cookies(request)
+    matched_token: str | None = None
+    for candidate in candidates:
+        if await resolve_user_session(request, candidate):
+            if request.state.user_id.int and request.state.tenant_id.int:
+                matched_token = candidate
+                break
+    if matched_token is None:
+        raise HTTPException(401, "A valid workspace session is required", headers=headers)
+    settings = request.app.state.settings
+    if len(candidates) > 1 and settings.auth_cookie_domain:
+        # Self-heal duplicate cookies by expiring any stale host-only cookie.
+        response.delete_cookie(
+            key=SESSION_COOKIE_NAME,
+            path="/",
+            domain=None,
+            secure=_cookie_secure(settings),
+            httponly=True,
+            samesite="lax",
+        )
     response.headers.update(headers)
     return WorkspaceSessionDTO(user_id=request.state.user_id, tenant_id=request.state.tenant_id)
 
@@ -549,7 +618,7 @@ async def me(request: Request):
             created_at=tenant.created_at,
         )
     else:
-        user_dto = UserDTO.model_validate(user)
+        user_dto = _user_dto(user)
 
     return AuthResponseDTO(
         is_admin=is_superadmin(user, settings),
@@ -968,3 +1037,143 @@ async def reset_password(data: ResetPasswordInput, request: Request):
             )
 
     return ResetPasswordResponseDTO(status="password_reset")
+
+
+class VerifyEmailInput(Contract):
+    token: str = Field(min_length=10, max_length=256)
+
+
+class VerifyEmailResponseDTO(Contract):
+    status: str = "verified"
+    email: str
+
+
+class ResendVerificationResponseDTO(Contract):
+    status: str
+    message: str
+
+
+def _send_verification_email_sync(settings: ApiSettings, to_email: str, verify_url: str) -> None:
+    msg = EmailMessage()
+    msg["Subject"] = "Verify your RepoHive email address"
+    msg["From"] = settings.smtp_from
+    msg["To"] = to_email
+    msg.set_content(
+        f"Welcome to RepoHive!\n\n"
+        f"Please verify your email address within 24 hours by opening this link:\n{verify_url}\n\n"
+        f"If you did not create a RepoHive account, you can safely ignore this email.\n"
+    )
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as client:
+        if settings.smtp_use_tls:
+            client.starttls()
+        if settings.smtp_username:
+            client.login(settings.smtp_username, settings.smtp_password.get_secret_value())
+        client.send_message(msg)
+
+
+async def _issue_and_send_verification(
+    db, settings: ApiSettings, user_id: UUID, email: str
+) -> bool:
+    raw_token = f"evf_{secrets.token_urlsafe(32)}"
+    async with db.raw_session() as raw:
+        raw.add(
+            EmailVerificationToken(
+                user_id=user_id,
+                token_hash=hash_session_token(raw_token),
+                expires_at=datetime.now(UTC) + timedelta(hours=24),
+            )
+        )
+        await raw.flush()
+
+    verify_url = f"{settings.dashboard_url.rstrip('/')}/verify-email?token={raw_token}"
+    if settings.smtp_host:
+        try:
+            await asyncio.to_thread(_send_verification_email_sync, settings, email, verify_url)
+            return True
+        except Exception:
+            import structlog
+
+            structlog.get_logger().warning(
+                "auth.verify_email.smtp_failed", user_id=str(user_id)
+            )
+            return False
+    import structlog
+
+    structlog.get_logger().info(
+        "auth.verify_email.token_issued_no_smtp", user_id=str(user_id)
+    )
+    return False
+
+
+@router.post("/verify-email", response_model=VerifyEmailResponseDTO)
+async def verify_email(data: VerifyEmailInput, request: Request):
+    request.app.state.rate_limiter.check(
+        request,
+        scope="auth:verify-email",
+        limit=request.app.state.settings.rate_limit_auth_per_minute,
+    )
+    db = request.app.state.db
+    token_hash = hash_session_token(data.token.strip())
+    now = datetime.now(UTC)
+
+    async with db.raw_session() as raw:
+        record = await raw.scalar(
+            select(EmailVerificationToken).where(
+                EmailVerificationToken.token_hash == token_hash
+            )
+        )
+        if record is None or record.used_at is not None:
+            raise HTTPException(400, "Verification link is invalid or already used")
+        exp = record.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=UTC)
+        if exp <= now:
+            raise HTTPException(400, "Verification link has expired")
+        user = await raw.get(User, record.user_id)
+        if user is None:
+            raise HTTPException(400, "Account not found")
+        user.email_verified_at = now
+        record.used_at = now
+        verified_email = user.email
+        await raw.flush()
+
+    return VerifyEmailResponseDTO(status="verified", email=verified_email)
+
+
+@router.post(
+    "/resend-verification",
+    response_model=ResendVerificationResponseDTO,
+    dependencies=[Depends(authenticate)],
+)
+async def resend_verification(request: Request):
+    settings = request.app.state.settings
+    uid: UUID | None = getattr(request.state, "user_id", None)
+    if uid is None:
+        raise HTTPException(401, "Sign in with a user account to verify your email")
+    db = request.app.state.db
+    async with db.raw_session() as raw:
+        user = await raw.get(User, uid)
+        if user is None:
+            raise HTTPException(404, "Account not found")
+        if user.email_verified_at is not None:
+            return ResendVerificationResponseDTO(
+                status="already_verified",
+                message="Your email address is already verified.",
+            )
+        email = user.email
+
+    request.app.state.rate_limiter.check(
+        request,
+        scope="auth:resend-verification",
+        limit=max(3, settings.rate_limit_auth_per_minute // 2),
+        account_key=email,
+    )
+    sent = await _issue_and_send_verification(db, settings, uid, email)
+    return ResendVerificationResponseDTO(
+        status="sent",
+        message=(
+            f"Verification email sent to {email}."
+            if sent
+            else "Verification link generated (SMTP delivery is not configured on this server)."
+        ),
+    )

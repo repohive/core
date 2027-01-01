@@ -22,6 +22,7 @@ router = APIRouter(
     dependencies=[Depends(workspace_access)],
     tags=["team"],
 )
+public_router = APIRouter(prefix="/api/v1/team", tags=["team"])
 
 TeamRole = Literal["owner", "maintainer", "viewer"]
 INVITE_TTL_DAYS = 7
@@ -428,3 +429,56 @@ async def remove_team_member(user_id: UUID, request: Request, s: Session):
     )
     await s.flush()
     return Response(status_code=204)
+
+
+class InvitePreviewDTO(Contract):
+    valid: bool = True
+    workspace_name: str
+    email: str | None = None
+    role: str
+    expires_at: datetime
+
+
+@public_router.get("/invites/{token}", response_model=InvitePreviewDTO)
+async def preview_team_invite(token: str, request: Request):
+    request.app.state.rate_limiter.check(
+        request,
+        scope="team:invite-preview",
+        limit=request.app.state.settings.rate_limit_auth_per_minute,
+    )
+    db = request.app.state.db
+    cleaned_token = token.strip()
+    token_hash = hash_session_token(cleaned_token)
+    now = datetime.now(UTC)
+
+    parsed_tid: UUID | None = None
+    if cleaned_token.startswith("inv_"):
+        parts = cleaned_token.split("_", 2)
+        if len(parts) == 3:
+            try:
+                parsed_tid = UUID(hex=parts[1])
+            except ValueError:
+                parsed_tid = None
+
+    invite_ctx = db.tenant_session(parsed_tid) if parsed_tid else db.raw_session()
+    async with invite_ctx as raw:
+        invite = await raw.scalar(
+            select(WorkspaceInvite).where(WorkspaceInvite.token_hash == token_hash)
+        )
+        if invite is None:
+            raise HTTPException(404, "Invite link is invalid")
+        if invite.revoked_at is not None:
+            raise HTTPException(410, "Invite has been revoked")
+        if invite.accepted_at is not None:
+            raise HTTPException(410, "Invite has already been used")
+        if _normalize_dt(invite.expires_at) <= now:
+            raise HTTPException(410, "Invite link has expired")
+        tenant = await raw.get(Tenant, invite.tenant_id)
+        ws_name = tenant.slug if tenant else "Workspace"
+        return InvitePreviewDTO(
+            valid=True,
+            workspace_name=ws_name,
+            email=invite.email,
+            role=invite.role,
+            expires_at=invite.expires_at,
+        )

@@ -28,7 +28,27 @@ from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
+import re
 from .security import SESSION_COOKIE_NAME, hash_session_token, parse_session_tenant
+
+SESSION_TOKEN_RE = re.compile(r"rs_[a-f0-9]{32}_[A-Za-z0-9_-]{43}")
+
+
+def extract_session_cookies(request: Request) -> list[str]:
+    raw = ";".join(request.headers.getlist("cookie"))
+    if len(raw) > 8192 or any(c in raw for c in "\r\n"):
+        return []
+    tokens: list[str] = []
+    for part in raw.split(";"):
+        name, sep, value = part.partition("=")
+        if sep and name.strip() == SESSION_COOKIE_NAME:
+            val = value.strip()
+            if SESSION_TOKEN_RE.fullmatch(val) and val not in tokens:
+                tokens.append(val)
+    fallback = request.cookies.get(SESSION_COOKIE_NAME)
+    if fallback and fallback not in tokens and SESSION_TOKEN_RE.fullmatch(fallback):
+        tokens.append(fallback)
+    return tokens
 from .settings import ApiSettings
 
 
@@ -175,9 +195,10 @@ async def authenticate(
             401, "Invalid authentication credentials", headers={"WWW-Authenticate": "Bearer"}
         )
 
-    cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
-    if cookie_token and await resolve_user_session(request, cookie_token):
-        return
+    cookie_candidates = extract_session_cookies(request)
+    for cookie_token in cookie_candidates:
+        if await resolve_user_session(request, cookie_token):
+            return
 
     if settings.dev_auth and not (
         settings.api_bearer_token and settings.api_bearer_token.get_secret_value()
