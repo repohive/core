@@ -255,6 +255,8 @@ async def test_encrypted_settings_manifest_and_llm_test(tmp_path):
                 assert ws.openai_api_key_enc.startswith("v1:")
                 assert "sk-proj-testkey" not in ws.openai_api_key_enc
 
+            from unittest.mock import AsyncMock
+            app.state.llm_test_completion = AsyncMock(return_value={"ok": True})
             test_ok = await client.post(
                 "/api/v1/settings/llm/test", json={"provider": "openai"}
             )

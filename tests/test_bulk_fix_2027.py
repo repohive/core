@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
@@ -123,6 +124,7 @@ async def test_llm_byok_status_and_delete(platform):
     assert openai_prov["status"] == "saved"
     assert openai_prov["last4"] == "9876"
 
+    platform.app.state.llm_test_completion = AsyncMock(return_value={"ok": True})
     test_res = await api.post("/api/v1/settings/llm/test", json={"provider": "openai"})
     assert test_res.status_code == 200
     assert test_res.json()["ok"] is True

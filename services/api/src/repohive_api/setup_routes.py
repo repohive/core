@@ -9,6 +9,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 import httpx
+import litellm
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from jwt.exceptions import InvalidKeyError
@@ -30,6 +31,7 @@ from repohive_contracts.config import AgentPolicy, AutoMergeRules, Triggers, Ver
 from repohive_contracts.core import Contract
 from repohive_db import ContactSubmission, GithubInstallation, Repository, User, WorkspaceSettings
 from repohive_db.github_app import github_app_credentials
+from repohive_llm import check_model_capabilities, validate_model_id
 from sqlalchemy import select
 
 from .auth import compute_setup_status, exchange_github_code
@@ -502,8 +504,8 @@ async def update_github_settings(request: Request, s: Session, data: GitHubSetti
 class LlmSettingsInput(Contract):
     # Accepted for backwards compatibility with older consoles; RepoHive is BYOK-only.
     llm_mode: str = "byok"
-    default_model: str = Field(default="openai/gpt-4o-mini", min_length=2, max_length=120)
-    fallback_models: list[str] = Field(default_factory=list)
+    default_model: str | None = Field(default=None, min_length=2, max_length=120)
+    fallback_models: list[str] | None = None
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None
     openrouter_api_key: str | None = None
@@ -519,8 +521,24 @@ async def update_llm_settings(request: Request, s: Session, data: LlmSettingsInp
     ws = await _get_or_create_settings(s, tid)
     secret = request.app.state.settings.repohive_secret_key.get_secret_value()
     ws.llm_mode = "byok"
-    ws.default_model = data.default_model.strip()
-    ws.fallback_models_json = [m.strip() for m in data.fallback_models if m.strip()]
+    if "default_model" in data.model_fields_set and data.default_model is not None:
+        cleaned_default = data.default_model.strip()
+        ok_model, model_err = validate_model_id(cleaned_default)
+        if not ok_model:
+            raise HTTPException(422, model_err)
+        ws.default_model = cleaned_default
+    if "fallback_models" in data.model_fields_set and data.fallback_models is not None:
+        cleaned_fallbacks: list[str] = []
+        for raw_m in data.fallback_models:
+            m = raw_m.strip()
+            if not m:
+                continue
+            ok_fb, fb_err = validate_model_id(m)
+            if not ok_fb:
+                raise HTTPException(422, fb_err)
+            if m not in cleaned_fallbacks:
+                cleaned_fallbacks.append(m)
+        ws.fallback_models_json = cleaned_fallbacks
     if "run_token_budget" in data.model_fields_set:
         ws.run_token_budget = data.run_token_budget
     meta = dict(ws.llm_provider_meta_json or {})
@@ -608,6 +626,24 @@ class LlmTestResponse(Contract):
     message: str
     verified_at: datetime | None = None
     error: str | None = None
+    supports_tools: bool | None = None
+
+
+def _default_probe_model(provider: str, workspace_model: str) -> str:
+    if workspace_model and workspace_model.lower().startswith(f"{provider}/"):
+        return workspace_model
+    return {
+        "openai": "openai/gpt-4.1",
+        "anthropic": "anthropic/claude-sonnet-4-5",
+        "openrouter": "openrouter/openai/gpt-4o-mini",
+    }[provider]
+
+
+def _sanitize_provider_error(exc: Exception, key: str) -> str:
+    msg = str(exc) or type(exc).__name__
+    if key and key in msg:
+        msg = msg.replace(key, "[REDACTED]")
+    return msg[:300]
 
 
 @router.post("/settings/llm/test", response_model=LlmTestResponse, dependencies=[require_owner])
@@ -616,18 +652,30 @@ async def test_llm_settings(request: Request, s: Session, data: LlmTestRequest):
     tid = s.info["tenant_id"]
     ws = await _get_or_create_settings(s, tid)
     secret = request.app.state.settings.repohive_secret_key.get_secret_value()
-    model = data.model or ws.default_model
+    model = (data.model or _default_probe_model(data.provider, ws.default_model)).strip()
+
+    ok_model, model_err = validate_model_id(model)
+    if not ok_model:
+        ms = max(1, int((time.perf_counter() - t0) * 1000))
+        return LlmTestResponse(
+            ok=False,
+            provider=data.provider,
+            model=model,
+            latency_ms=ms,
+            message=model_err,
+            error=model_err,
+        )
 
     enc_map = {
-        "openai": ("openai_api_key", ws.openai_api_key_enc, "sk-"),
-        "anthropic": ("anthropic_api_key", ws.anthropic_api_key_enc, "sk-ant-"),
-        "openrouter": ("openrouter_api_key", ws.openrouter_api_key_enc, "sk-or-"),
+        "openai": ("openai_api_key", ws.openai_api_key_enc),
+        "anthropic": ("anthropic_api_key", ws.anthropic_api_key_enc),
+        "openrouter": ("openrouter_api_key", ws.openrouter_api_key_enc),
     }
-    field, enc, prefix = enc_map[data.provider]
+    field, enc = enc_map[data.provider]
     key = decrypt_secret(secret, tid, field, enc)
-    ms = max(1, int((time.perf_counter() - t0) * 1000))
     meta = dict(ws.llm_provider_meta_json or {})
     if not key:
+        ms = max(1, int((time.perf_counter() - t0) * 1000))
         err = f"No {data.provider} API key saved yet. Save a key first to verify."
         return LlmTestResponse(
             ok=False,
@@ -638,6 +686,7 @@ async def test_llm_settings(request: Request, s: Session, data: LlmTestRequest):
             error=err,
         )
     if len(key) < 12:
+        ms = max(1, int((time.perf_counter() - t0) * 1000))
         err = f"Saved {data.provider} key looks too short."
         meta[data.provider] = {
             **(meta.get(data.provider) or {}),
@@ -655,6 +704,40 @@ async def test_llm_settings(request: Request, s: Session, data: LlmTestRequest):
             message=err,
             error=err,
         )
+
+    caps = check_model_capabilities(model)
+    completion_fn = getattr(request.app.state, "llm_test_completion", None) or litellm.acompletion
+    try:
+        await completion_fn(
+            model=model,
+            messages=[{"role": "user", "content": "Reply with OK."}],
+            max_tokens=8,
+            api_key=key,
+            num_retries=0,
+            timeout=15,
+        )
+    except Exception as exc:
+        ms = max(1, int((time.perf_counter() - t0) * 1000))
+        err = f"{data.provider} check failed for {model}: {_sanitize_provider_error(exc, key)}"
+        meta[data.provider] = {
+            **(meta.get(data.provider) or {}),
+            "last4": key[-4:],
+            "verified_at": None,
+            "last_error": err,
+        }
+        ws.llm_provider_meta_json = meta
+        await s.flush()
+        return LlmTestResponse(
+            ok=False,
+            provider=data.provider,
+            model=model,
+            latency_ms=ms,
+            message=err,
+            error=err,
+            supports_tools=caps.supports_tools,
+        )
+
+    ms = max(1, int((time.perf_counter() - t0) * 1000))
     now = datetime.now(UTC)
     meta[data.provider] = {
         **(meta.get(data.provider) or {}),
@@ -664,14 +747,19 @@ async def test_llm_settings(request: Request, s: Session, data: LlmTestRequest):
     }
     ws.llm_provider_meta_json = meta
     await s.flush()
-    hint = f" (expected prefix '{prefix}')" if not key.startswith(prefix) else ""
+    tool_note = (
+        "Tool calling supported."
+        if caps.supports_tools
+        else "Warning: model does not advertise tool-calling support."
+    )
     return LlmTestResponse(
         ok=True,
         provider=data.provider,
         model=model,
         latency_ms=ms,
-        message=f"Encrypted {data.provider} key verified and decryptable for {model}{hint}.",
+        message=f"Verified {data.provider} key with live call to {model} ({ms} ms). {tool_note}",
         verified_at=now,
+        supports_tools=caps.supports_tools,
     )
 
 

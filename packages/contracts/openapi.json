@@ -2282,18 +2282,31 @@
             "type": "boolean"
           },
           "default_model": {
-            "default": "openai/gpt-4o-mini",
-            "maxLength": 120,
-            "minLength": 2,
-            "title": "Default Model",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "minLength": 2,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Model"
           },
           "fallback_models": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Fallback Models",
-            "type": "array"
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback Models"
           },
           "llm_mode": {
             "default": "byok",
@@ -2400,6 +2413,17 @@
           "provider": {
             "title": "Provider",
             "type": "string"
+          },
+          "supports_tools": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supports Tools"
           },
           "verified_at": {
             "anyOf": [
