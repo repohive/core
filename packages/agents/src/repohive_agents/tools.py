@@ -214,3 +214,44 @@ def summarize_tool_args(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "criteria_keys": sorted((args.get("criteria_evidence") or {}).keys()),
         }
     return {}
+
+
+_ARG_ALIASES: dict[str, dict[str, str]] = {
+    "apply_patch": {"diff": "patch", "patch_text": "patch", "unified_diff": "patch"},
+    "read_file": {"file": "path", "file_path": "path", "filepath": "path"},
+    "write_file": {
+        "file": "path",
+        "file_path": "path",
+        "filepath": "path",
+        "contents": "content",
+        "text": "content",
+    },
+    "replace_in_file": {
+        "file": "path",
+        "file_path": "path",
+        "old_str": "old_string",
+        "old": "old_string",
+        "new_str": "new_string",
+        "new": "new_string",
+    },
+    "run_command": {"cmd": "command", "shell_command": "command"},
+    "search_files": {"query": "pattern", "regex": "pattern", "path": "path_prefix"},
+    "list_files": {"path": "path_prefix", "directory": "path_prefix"},
+}
+
+
+def normalize_tool_args(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Map common argument aliases and drop unknown keys so a harmless extra field
+    (e.g. `path` alongside `patch`) does not abort the run."""
+    model = TOOLS.get(name)
+    if model is None or not isinstance(arguments, dict):
+        return arguments
+    fields = set(model.model_fields)
+    aliases = _ARG_ALIASES.get(name, {})
+    out: dict[str, Any] = {}
+    for key, value in arguments.items():
+        target = key if key in fields else aliases.get(key)
+        if target is None or target not in fields or target in out:
+            continue
+        out[target] = value
+    return out

@@ -64,6 +64,7 @@ from .tools import (
     WriteFileArgs,
     build_tool_schemas,
     extract_patch_paths,
+    normalize_tool_args,
     summarize_tool_args,
 )
 
@@ -399,8 +400,21 @@ class AgentLoopOrchestrator:
     ) -> tuple[str, bool, CommandRecord | None]:
         """Execute one non-finish tool. Returns (output, edited_workspace, command_record)."""
         if call.name not in AGENTS[agent].tools:
-            raise PermissionError("Tool disabled for agent")
-        args = TOOLS[call.name].model_validate(call.arguments)
+            return f"Error: tool '{call.name}' is not available to this agent.", False, None
+        try:
+            args = TOOLS[call.name].model_validate(normalize_tool_args(call.name, call.arguments))
+        except ValidationError as exc:
+            problems = "; ".join(
+                f"{'.'.join(str(p) for p in e['loc']) or 'arguments'}: {e['msg']}"
+                for e in exc.errors()
+            )
+            schema = json.dumps(TOOLS[call.name].model_json_schema().get("properties", {}))
+            return (
+                f"Error: invalid arguments for {call.name}: {problems}. "
+                f"Call {call.name} again using exactly these parameters: {schema}",
+                False,
+                None,
+            )
 
         if isinstance(args, WriteFileArgs):
             check_scope(config.policy, agent, [args.path], 0, task_scope=scope)
@@ -819,8 +833,12 @@ class AgentLoopOrchestrator:
                     )
                     continue
 
-                # Regular non-finish tool
-                output, edited, cmd_rec = await self._tool(call, agent, config, scope)
+                # Regular non-finish tool. Recoverable tool errors (bad args, policy scope,
+                # unknown tool) are reported back to the model instead of aborting the run.
+                try:
+                    output, edited, cmd_rec = await self._tool(call, agent, config, scope)
+                except (PermissionError, ValueError) as exc:
+                    output, edited, cmd_rec = f"Error: {type(exc).__name__}: {exc}", False, None
                 if edited:
                     edits_made += 1
                     commands_after_last_edit = []
@@ -913,7 +931,10 @@ class AgentLoopOrchestrator:
                 if steps >= loop_limit:
                     raise RuntimeError("Agent step budget exhausted")
                 steps += 1
-                output, _, _ = await self._tool(call, agent, config, scope)
+                try:
+                    output, _, _ = await self._tool(call, agent, config, scope)
+                except (PermissionError, ValueError) as exc:
+                    output = f"Error: {type(exc).__name__}: {exc}"
                 if journal:
                     await journal(
                         "tool_call",

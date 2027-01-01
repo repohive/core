@@ -388,3 +388,53 @@ async def test_webhook_delivery_status_lifecycle(platform):
     async with db.tenant_session(ref.tenant_id) as s:
         d_done = await s.scalar(select(WebhookDelivery).where(WebhookDelivery.id == delivery_pk))
         assert d_done is not None and d_done.status == "processed"
+
+
+async def test_extra_tool_arguments_are_reported_not_fatal(local_runner, repo_checkout):
+    source, sha = repo_checkout
+    complete = AsyncMock(
+        side_effect=[
+            # Model sends an unexpected extra "path" with apply_patch (crashed run a2cc969e).
+            _resp(
+                tool=(
+                    "apply_patch",
+                    {
+                        "path": "app.py",
+                        "patch": "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-VALUE = 0\n+VALUE = 42\n",
+                    },
+                )
+            ),
+            # Unknown tool name must not abort the run either.
+            _resp(tool=("edit_file", {"path": "app.py"})),
+            # Missing required argument -> error returned to the model.
+            _resp(tool=("replace_in_file", {"path": "app.py", "old_string": "VALUE = 0"})),
+            # Alias "file_path" is accepted.
+            _resp(
+                tool=(
+                    "replace_in_file",
+                    {"file_path": "app.py", "old_string": "VALUE = 0", "new_string": "VALUE = 42"},
+                )
+            ),
+            _resp(
+                tool=(
+                    "finish",
+                    {"summary": "Set VALUE to 42", "confidence": 0.95, "criteria_evidence": {}},
+                )
+            ),
+        ]
+    )
+    router = LLMRouter(
+        ["openai/gpt-4.1"],
+        completion=complete,
+        prices_per_million={"openai/gpt-4.1": (Decimal(2), Decimal(8))},
+    )
+    result = await AgentLoopOrchestrator(router, local_runner).run(
+        agent="fix",
+        tenant_id=uuid4(),
+        config=BaseConfiguration(sha, _policy(), RepoEnvironment(), {}),
+        source=source,
+        request="Fix compute()",
+    )
+    assert result.verification == "passed"
+    assert "VALUE = 42" in (result.changes["app.py"] or "")
+    assert [a.kind for a in result.write_plan] == ["commit_files", "open_pr"]
