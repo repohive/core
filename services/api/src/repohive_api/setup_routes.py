@@ -22,6 +22,8 @@ from repohive_contracts import (
     RepoPolicy,
     SetupStatusDTO,
     ProviderStatusDTO,
+    RepositoryDTO,
+    StackDetectionDTO,
     WorkspaceSettingsDTO,
 )
 from repohive_contracts.config import AgentPolicy, AutoMergeRules, Triggers, Verification
@@ -31,6 +33,14 @@ from repohive_db.github_app import github_app_credentials
 from sqlalchemy import select
 
 from .auth import compute_setup_status, exchange_github_code
+from .repo_health import (
+    STACK_PRESETS,
+    check_repo_activation_health,
+    detect_repo_stack,
+    gated_agents_for_entitlements,
+    repo_to_dto,
+    resolve_tenant_entitlements,
+)
 from .github_installations import (
     GITHUB_API,
     app_headers,
@@ -68,39 +78,6 @@ public = APIRouter(prefix="/api/v1/public", tags=["public"])
 callback_router = APIRouter(prefix="/api/v1", tags=["setup"])
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-
-STACK_PRESETS: dict[str, dict[str, Any]] = {
-    "python-uv": {
-        "base_image": "python:3.12-slim",
-        "setup_commands": ["uv sync --frozen"],
-        "verify_commands": ["uv run ruff check .", "uv run pytest -q"],
-        "network_allowlist": ["pypi.org", "files.pythonhosted.org"],
-    },
-    "node-pnpm": {
-        "base_image": "node:22-slim",
-        "setup_commands": ["corepack enable", "pnpm install --frozen-lockfile"],
-        "verify_commands": ["pnpm lint", "pnpm test"],
-        "network_allowlist": ["registry.npmjs.org"],
-    },
-    "go": {
-        "base_image": "golang:1.23-bookworm",
-        "setup_commands": ["go mod download"],
-        "verify_commands": ["go vet ./...", "go test ./..."],
-        "network_allowlist": ["proxy.golang.org", "sum.golang.org"],
-    },
-    "rust": {
-        "base_image": "rust:1.83-slim",
-        "setup_commands": ["cargo fetch"],
-        "verify_commands": ["cargo clippy --all-targets", "cargo test"],
-        "network_allowlist": ["crates.io", "static.crates.io"],
-    },
-    "custom": {
-        "base_image": "ubuntu:24.04",
-        "setup_commands": [],
-        "verify_commands": ["make test"],
-        "network_allowlist": [],
-    },
-}
 
 SKILL_TEMPLATES: dict[str, str] = {
     "triage": "# Triage Agent\n\nClassify incoming issues, identify root cause area, and suggest concrete next labels or /fix commands without making code edits.\n",
@@ -710,9 +687,17 @@ class DeployBotsRequest(Contract):
             "build",
         ]
     )
-    stack_preset: Literal["python-uv", "node-pnpm", "go", "rust", "custom"] = "python-uv"
+    stack_preset: Literal[
+        "python-uv", "node-npm", "node-pnpm", "node-yarn", "node-bun", "go", "rust", "custom"
+    ] = "python-uv"
     verify_commands: list[str] = Field(default_factory=list)
     setup_command: str | None = None
+    verify_setup: str | None = None
+    base_image: str | None = None
+    setup_commands: list[str] | None = None
+    network_allowlist: list[str] | None = None
+    environment_json: dict[str, Any] | None = None
+    policy_json: dict[str, Any] | None = None
     allow_paths: list[str] = Field(default_factory=lambda: ["**"])
     deny_paths: list[str] = Field(
         default_factory=lambda: [".github/workflows/**", ".agents/**"]
@@ -731,9 +716,26 @@ async def deploy_bots(
     tid = s.info["tenant_id"]
     preset = STACK_PRESETS[data.stack_preset]
     verify_cmds = data.verify_commands or list(preset["verify_commands"])
-    setup_cmd = data.setup_command
-    if setup_cmd is None and preset["setup_commands"]:
-        setup_cmd = " && ".join(preset["setup_commands"])
+    env_setup_cmds = (
+        list(data.setup_commands)
+        if data.setup_commands is not None
+        else list(preset["setup_commands"])
+    )
+    if "verify_setup" in data.model_fields_set:
+        setup_cmd = data.verify_setup
+    elif "setup_command" in data.model_fields_set:
+        setup_cmd = data.setup_command
+    elif data.setup_commands is not None:
+        setup_cmd = " && ".join(env_setup_cmds) if env_setup_cmds else None
+    elif env_setup_cmds:
+        setup_cmd = " && ".join(env_setup_cmds)
+    else:
+        setup_cmd = None
+
+    entitlements = await resolve_tenant_entitlements(s, request.app.state.settings)
+    gated = gated_agents_for_entitlements(entitlements)
+    gated_requested = sorted(a for a in data.agents if a in gated)
+    effective_agents = [a for a in data.agents if a not in gated]
 
     auto_merge: AutoMergeRules | Literal[False] = False
     if data.auto_merge_enabled and data.auto_merge_paths:
@@ -746,7 +748,7 @@ async def deploy_bots(
     agents_cfg: dict[AgentName, AgentPolicy] = {}
     for agent_name in data.agents:
         agents_cfg[agent_name] = AgentPolicy(
-            enabled=True,
+            enabled=(agent_name in effective_agents),
             allow=list(data.allow_paths),
             deny=list(data.deny_paths),
             auto_merge=auto_merge if agent_name in {"review", "rebase"} else False,
@@ -755,24 +757,38 @@ async def deploy_bots(
 
     commands_map: dict[str, AgentName] = {}
     labels_map: dict[str, AgentName] = {}
-    for a in data.agents:
+    for a in effective_agents:
         cmd_key = "/" + a.replace("_", "-")
         commands_map[cmd_key] = a
         labels_map[f"repohive:{a}"] = a
 
-    policy = RepoPolicy(
-        version=1,
-        verify=Verification(setup=setup_cmd, commands=verify_cmds, timeout_sec=900),
-        triggers=Triggers(commands=commands_map, labels=labels_map),
-        agents=agents_cfg,
-    )
-    environment = RepoEnvironment(
-        base_image=preset["base_image"],
-        setup_commands=list(preset["setup_commands"]),
-        env_allowlist=[],
-        network_allowlist=list(preset["network_allowlist"]),
-        timeout_seconds=900,
-    )
+    if data.policy_json is not None:
+        policy = RepoPolicy.model_validate(data.policy_json)
+        for g_ag in gated:
+            if g_ag in policy.agents:
+                policy.agents[g_ag].enabled = False
+    else:
+        policy = RepoPolicy(
+            version=1,
+            verify=Verification(setup=setup_cmd, commands=verify_cmds, timeout_sec=900),
+            triggers=Triggers(commands=commands_map, labels=labels_map),
+            agents=agents_cfg,
+        )
+
+    if data.environment_json is not None:
+        environment = RepoEnvironment.model_validate(data.environment_json)
+    else:
+        environment = RepoEnvironment(
+            base_image=data.base_image or preset["base_image"],
+            setup_commands=env_setup_cmds,
+            env_allowlist=[],
+            network_allowlist=(
+                list(data.network_allowlist)
+                if data.network_allowlist is not None
+                else list(preset["network_allowlist"])
+            ),
+            timeout_seconds=900,
+        )
 
     policy_dict = policy.model_dump(mode="json", by_alias=True)
     env_dict = environment.model_dump(mode="json", by_alias=True)
@@ -787,7 +803,7 @@ async def deploy_bots(
             content=json.dumps(env_dict, indent=2) + "\n",
         ),
     ]
-    for a in data.agents:
+    for a in effective_agents:
         files.append(
             GeneratedFileDTO(
                 path=f".agents/skills/{a}.md",
@@ -808,6 +824,7 @@ async def deploy_bots(
             policy=policy_dict,
             environment=env_dict,
             files=files,
+            gated_agents=gated_requested,
             message=f"Preview generated for {len(files)} files in {repo.full_name}.",
         )
 
@@ -944,3 +961,63 @@ async def submit_contact(request: Request, data: ContactInput):
         await raw.refresh(row)
 
     return ContactResponseDTO(id=row.id, status="received", created_at=row.created_at)
+
+
+class DetectStackInput(Contract):
+    repo_id: UUID
+
+
+@router.post("/repos/{repo_id}/detect-stack", response_model=StackDetectionDTO)
+async def detect_repo_stack_endpoint(request: Request, repo_id: UUID, s: Session):
+    repo = await lookup(s, Repository, repo_id)
+    install = await lookup(s, GithubInstallation, repo.installation_id)
+    if install.suspended_at is not None:
+        raise HTTPException(403, "GitHub App installation is suspended")
+    access = request.app.state.access(install, repo)
+    return await detect_repo_stack(access, repo)
+
+
+@router.post("/setup/detect-stack", response_model=StackDetectionDTO)
+async def detect_setup_stack_endpoint(request: Request, data: DetectStackInput, s: Session):
+    return await detect_repo_stack_endpoint(request, data.repo_id, s)
+
+
+@router.post("/repos/sync", response_model=GitHubSyncResult)
+async def sync_repositories_alias(request: Request, s: Session):
+    return await sync_github_installations(request, s)
+
+
+@router.post(
+    "/repos/{repo_id}/check-health",
+    response_model=RepositoryDTO,
+    dependencies=[require_maintainer],
+)
+async def check_repository_health(request: Request, repo_id: UUID, s: Session):
+    repo = await lookup(s, Repository, repo_id)
+    await check_repo_activation_health(s, request, repo, fire_alert=True)
+    entitlements = await resolve_tenant_entitlements(s, request.app.state.settings)
+    return repo_to_dto(repo, entitlements)
+
+
+@router.post(
+    "/repos/{repo_id}/recreate-activation-pr",
+    response_model=DeployBotsResponseDTO,
+    dependencies=[require_maintainer],
+)
+async def recreate_activation_pr(request: Request, repo_id: UUID, s: Session):
+    repo = await lookup(s, Repository, repo_id)
+    install = await lookup(s, GithubInstallation, repo.installation_id)
+    if install.suspended_at is not None:
+        raise HTTPException(403, "GitHub App installation is suspended")
+    access = request.app.state.access(install, repo)
+    detected = await detect_repo_stack(access, repo)
+    req = DeployBotsRequest(
+        stack_preset=detected.stack,  # type: ignore[arg-type]
+        base_image=detected.base_image,
+        setup_commands=detected.setup_commands,
+        verify_setup=detected.verify_setup,
+        verify_commands=detected.verify_commands,
+        network_allowlist=detected.network_allowlist,
+        dry_run=False,
+    )
+    return await deploy_bots(request, repo_id, req, s)

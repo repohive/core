@@ -44,6 +44,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from stripe import SignatureVerificationError
 
 from .mobile_push import send_tenant_push
+from .repo_health import repo_to_dto, resolve_tenant_entitlements
 from .repo_activation import (
     check_activation,
     locked_installation,
@@ -102,8 +103,17 @@ class RepoInput(Contract):
 
 
 @router.get("/repos", response_model=list[RepositoryDTO])
-async def repos(s: Session):
-    return (await s.scalars(scoped(s, Repository).order_by(Repository.full_name))).all()
+async def repos(request: Request, s: Session):
+    entitlements = await resolve_tenant_entitlements(s, request.app.state.settings)
+    rows = (await s.scalars(scoped(s, Repository).order_by(Repository.full_name))).all()
+    return [repo_to_dto(r, entitlements) for r in rows]
+
+
+@router.get("/repos/{repo_id}", response_model=RepositoryDTO)
+async def get_repo_detail(repo_id: UUID, request: Request, s: Session):
+    repo = await lookup(s, Repository, repo_id)
+    entitlements = await resolve_tenant_entitlements(s, request.app.state.settings)
+    return repo_to_dto(repo, entitlements)
 
 
 @router.post("/repos", response_model=RepositoryDTO, dependencies=[require_maintainer])
