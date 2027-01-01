@@ -789,5 +789,10 @@ class AgentActivities:
                     },
                     issues="write",
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                activity.logger.warning(
+                    "Could not post failure comment for run %s: %s: %s",
+                    ref.run_id,
+                    type(exc).__name__,
+                    str(exc)[:300],
+                )

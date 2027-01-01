@@ -45,6 +45,18 @@ class RepoAccess:
         response.raise_for_status()
         return response.json()
 
+    async def post(self, suffix: str, *, json: Any = None, **permissions: str) -> Any:
+        """POST to the repository API with an explicitly scoped installation token."""
+        if not permissions:
+            raise ValueError("Explicit permissions required for repository writes")
+        response = await self.client.post(
+            self.prefix + suffix,
+            json=json,
+            headers=await self.headers(**permissions),
+        )
+        response.raise_for_status()
+        return response.json()
+
     async def pages(self, suffix: str, key: str | None = None, **permissions: str) -> list[dict]:
         result = []
         for page in range(1, 102):

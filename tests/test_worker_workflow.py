@@ -336,7 +336,15 @@ async def test_workflow_offline(platform, monkeypatch, failure):
         else:
             assert await instance.run(ref) == "DONE"
     assert calls[-1] == "record_usage" and "cleanup_sandbox" in calls
-    assert runner.stop_count == 1 and bool(platform.github.writes) == (failure is None)
+    assert runner.stop_count == 1
+    if failure is None:
+        assert platform.github.writes
+    elif failure == "cancel":
+        assert not platform.github.writes
+    else:
+        # Honest failure: a failed run reports its reason on the triggering issue.
+        assert [path for path, _ in platform.github.writes] == ["/issues/3/comments"]
+        assert "run failed" in platform.github.writes[0][1]["body"]
     run = (await platform.client.get(f"/api/v1/runs/{ref.run_id}")).json()
     assert run["status"] == ("CANCELED" if failure == "cancel" else "FAILED" if failure else "DONE")
     if not failure:
