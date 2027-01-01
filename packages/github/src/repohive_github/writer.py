@@ -115,7 +115,13 @@ class GitHubWriteGate:
         return sanitize_output(value, self.config.policy.mention_policy)
 
     async def _write(
-        self, method: str, endpoint: str, permission: str, payload: dict | None = None
+        self,
+        method: str,
+        endpoint: str,
+        permission: str,
+        payload: dict | None = None,
+        *,
+        extra_permissions: dict[str, str] | None = None,
     ) -> Any:
         enabled(self.config.policy, self.agent)
         if not await self.authorized():
@@ -126,7 +132,7 @@ class GitHubWriteGate:
             method,
             self.access.prefix + endpoint,
             json=payload,
-            headers=await self.access.headers(**{permission: "write"}),
+            headers=await self.access.headers(**{**(extra_permissions or {}), permission: "write"}),
         )
         if response.status_code >= 400:
             # GitHub explains 422s (e.g. title too long, invalid base) in the body.
@@ -245,6 +251,10 @@ class GitHubWriteGate:
                     "title": pr_title(self.clean(title)),
                     "body": self.clean(body),
                 },
+                # GitHub answers 422 "not all refs are readable" when the token
+                # cannot read repository contents, so the head and base refs
+                # must be readable by the token that opens the pull request.
+                extra_permissions={"contents": "read"},
             )
 
         except httpx.HTTPStatusError as exc:
