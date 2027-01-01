@@ -146,7 +146,10 @@ async def test_comment_only_diff_rejected_then_repaired(local_runner, repo_check
                 )
             ),
             _resp(
-                tool=("finish", {"summary": "Added note", "confidence": 0.8, "criteria_evidence": {}})
+                tool=(
+                    "finish",
+                    {"summary": "Added note", "confidence": 0.8, "criteria_evidence": {}},
+                )
             ),
             _resp(
                 tool=(
@@ -233,11 +236,7 @@ async def test_verify_failure_triggers_repair_loop_and_succeeds(local_runner, re
 
 async def test_missing_criteria_evidence_rejected_then_accepted(local_runner, repo_checkout):
     source, sha = repo_checkout
-    request = (
-        "Fix compute() bug:\n"
-        "- compute() must return 42\n"
-        "- keep test_app.py passing"
-    )
+    request = "Fix compute() bug:\n- compute() must return 42\n- keep test_app.py passing"
     contract = build_task_contract(
         "fix", request, BaseConfiguration(sha, _policy(), RepoEnvironment(), {})
     )
@@ -253,7 +252,9 @@ async def test_missing_criteria_evidence_rejected_then_accepted(local_runner, re
                     {"path": "app.py", "old_string": "VALUE = 0", "new_string": "VALUE = 42"},
                 )
             ),
-            _resp(tool=("finish", {"summary": "Fixed", "confidence": 0.9, "criteria_evidence": {}})),
+            _resp(
+                tool=("finish", {"summary": "Fixed", "confidence": 0.9, "criteria_evidence": {}})
+            ),
             _resp(
                 tool=(
                     "finish",
@@ -438,3 +439,135 @@ async def test_extra_tool_arguments_are_reported_not_fatal(local_runner, repo_ch
     assert result.verification == "passed"
     assert "VALUE = 42" in (result.changes["app.py"] or "")
     assert [a.kind for a in result.write_plan] == ["commit_files", "open_pr"]
+
+
+def _big_resp(tool: tuple[str, dict], prompt_tokens: int = 3000) -> ModelResponse:
+    resp = _resp(tool=tool)
+    resp.usage = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": 15,
+        "total_tokens": prompt_tokens + 15,
+    }
+    return resp
+
+
+async def test_token_budget_exhausted_after_verified_edit_is_gated_not_discarded(
+    local_runner, repo_checkout
+):
+    source, sha = repo_checkout
+    complete = AsyncMock(
+        side_effect=[
+            _big_resp(
+                (
+                    "replace_in_file",
+                    {"path": "app.py", "old_string": "VALUE = 0", "new_string": "VALUE = 42"},
+                )
+            ),
+            _big_resp(("run_command", {"command": "python3 -B test_app.py"})),
+            _big_resp(("diff", {})),
+            _big_resp(("diff", {})),
+            _big_resp(("diff", {})),
+            _big_resp(("diff", {})),
+        ]
+    )
+    router = LLMRouter(
+        ["openai/gpt-4.1"],
+        completion=complete,
+        prices_per_million={"openai/gpt-4.1": (Decimal(2), Decimal(8))},
+    )
+    result = await AgentLoopOrchestrator(router, local_runner, token_budget=9000).run(
+        agent="fix",
+        tenant_id=uuid4(),
+        config=BaseConfiguration(sha, _policy(), RepoEnvironment(), {}),
+        source=source,
+        request="Fix compute()",
+    )
+    assert result.verification == "passed"
+    assert "VALUE = 42" in (result.changes["app.py"] or "")
+    assert [a.kind for a in result.write_plan] == ["commit_files", "open_pr"]
+    assert "Completion Gate verified the changed tree" in result.report.summary
+
+
+async def test_token_budget_exhausted_with_broken_edit_still_fails(local_runner, repo_checkout):
+    source, sha = repo_checkout
+    complete = AsyncMock(
+        side_effect=[
+            _big_resp(
+                (
+                    "replace_in_file",
+                    {"path": "app.py", "old_string": "VALUE = 0", "new_string": "VALUE = 7"},
+                )
+            ),
+            _big_resp(("diff", {})),
+            _big_resp(("diff", {})),
+            _big_resp(("diff", {})),
+            _big_resp(("diff", {})),
+        ]
+    )
+    router = LLMRouter(
+        ["openai/gpt-4.1"],
+        completion=complete,
+        prices_per_million={"openai/gpt-4.1": (Decimal(2), Decimal(8))},
+    )
+    with pytest.raises(
+        Exception, match="Insufficient tokens|Provider usage exceeded|Completion Gate|verify"
+    ):
+        await AgentLoopOrchestrator(router, local_runner, token_budget=9000).run(
+            agent="fix",
+            tenant_id=uuid4(),
+            config=BaseConfiguration(sha, _policy(), RepoEnvironment(), {}),
+            source=source,
+            request="Fix compute()",
+        )
+
+
+async def test_diff_tool_bounds_huge_generated_lines(local_runner, repo_checkout):
+    source, sha = repo_checkout
+    complete = AsyncMock(
+        side_effect=[
+            _resp(
+                tool=(
+                    "write_file",
+                    {"path": "bundle.py", "content": "X = '" + "a" * 200000 + "'\n"},
+                )
+            ),
+            _resp(tool=("diff", {})),
+            _resp(
+                tool=(
+                    "replace_in_file",
+                    {"path": "app.py", "old_string": "VALUE = 0", "new_string": "VALUE = 42"},
+                )
+            ),
+            _resp(
+                tool=("finish", {"summary": "Fixed", "confidence": 0.9, "criteria_evidence": {}})
+            ),
+        ]
+    )
+    router = LLMRouter(
+        ["openai/gpt-4.1"],
+        completion=complete,
+        prices_per_million={"openai/gpt-4.1": (Decimal(2), Decimal(8))},
+    )
+    policy = RepoPolicy.model_validate(
+        {
+            "agents": {"fix": {"enabled": True, "allow": ["*.py"]}},
+            "verify": {"commands": ["python3 -B test_app.py"]},
+        }
+    )
+    await AgentLoopOrchestrator(router, local_runner).run(
+        agent="fix",
+        tenant_id=uuid4(),
+        config=BaseConfiguration(sha, policy, RepoEnvironment(), {}),
+        source=source,
+        request="Fix compute()",
+    )
+    seen = [
+        str(m.get("content") or "")
+        for call in complete.call_args_list
+        for m in (call.kwargs.get("messages") or (call.args[0] if call.args else []))
+        if isinstance(m, dict) and m.get("role") == "tool"
+    ]
+    diff_msgs = [s for s in seen if "Diff stat:" in s]
+    assert diff_msgs, "diff output was not returned to the model"
+    assert all(len(s) < 12000 for s in diff_msgs)
+    assert any("more chars on this line" in s for s in diff_msgs)

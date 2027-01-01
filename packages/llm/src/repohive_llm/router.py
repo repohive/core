@@ -101,7 +101,10 @@ def validate_model_id(model: str) -> tuple[bool, str]:
         return True, ""
     prefixes = _KNOWN_PROVIDER_PREFIXES.get(provider, ())
     rest_lower = rest.lower()
-    if any(rest_lower == p or rest_lower.startswith(p + "-") or rest_lower.startswith(p + ".") for p in prefixes):
+    if any(
+        rest_lower == p or rest_lower.startswith(p + "-") or rest_lower.startswith(p + ".")
+        for p in prefixes
+    ):
         return True, ""
     return (
         False,
@@ -167,7 +170,11 @@ def default_run_token_budget(model: str | None = None) -> int:
 
 
 def compact_messages(
-    messages: Messages, *, keep_tail: int = 6, max_tool_chars: int = 1200
+    messages: Messages,
+    *,
+    keep_tail: int = 6,
+    max_tool_chars: int = 1200,
+    max_tail_tool_chars: int | None = None,
 ) -> Messages:
     """Compact older tool outputs while keeping system, initial user prompt, and recent turns."""
     if len(messages) <= keep_tail + 2:
@@ -192,6 +199,25 @@ def compact_messages(
             )
         else:
             compacted.append(msg)
+    if max_tail_tool_chars is not None:
+        bounded: Messages = []
+        for msg in tail:
+            if (
+                msg.get("role") == "tool"
+                and isinstance(msg.get("content"), str)
+                and len(msg["content"]) > max_tail_tool_chars
+            ):
+                raw = msg["content"]
+                bounded.append(
+                    {
+                        **msg,
+                        "content": raw[:max_tail_tool_chars]
+                        + f"\n... [compacted {len(raw) - max_tail_tool_chars} chars of tool output]",
+                    }
+                )
+            else:
+                bounded.append(msg)
+        tail = bounded
     return head + compacted + tail
 
 

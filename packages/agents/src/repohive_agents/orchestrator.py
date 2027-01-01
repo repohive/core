@@ -27,6 +27,7 @@ from repohive_llm.router import (
     DEFAULT_RUN_TOKEN_BUDGET,
     LLMRouter,
     Messages,
+    TokenBudgetExceeded,
     ToolCall,
     Usage,
     check_model_capabilities,
@@ -67,6 +68,9 @@ from .tools import (
     normalize_tool_args,
     summarize_tool_args,
 )
+
+MAX_DIFF_OUTPUT = 6000
+MAX_DIFF_LINE_CHARS = 300
 
 __all__ = [
     "AGENTS",
@@ -200,7 +204,9 @@ def _build_evidence_report(
     derived_actions = list(finish_args.actions)
     if not derived_actions:
         if files_changed:
-            derived_actions.append(f"Modified {len(files_changed)} file(s): {', '.join(files_changed[:10])}")
+            derived_actions.append(
+                f"Modified {len(files_changed)} file(s): {', '.join(files_changed[:10])}"
+            )
         for rec in command_ledger[-5:]:
             derived_actions.append(f"Ran `{rec.command}` (exit {rec.exit_code})")
     citations = list(finish_args.citations) or files_changed[:15]
@@ -419,7 +425,9 @@ class AgentLoopOrchestrator:
         if isinstance(args, WriteFileArgs):
             check_scope(config.policy, agent, [args.path], 0, task_scope=scope)
             await self.runner.write_file(args.path, args.content)
-            lines = args.content.count("\n") + (1 if args.content and not args.content.endswith("\n") else 0)
+            lines = args.content.count("\n") + (
+                1 if args.content and not args.content.endswith("\n") else 0
+            )
             return f"Written {args.path} ({len(args.content)} chars, {lines} lines).", True, None
 
         if isinstance(args, ReplaceInFileArgs):
@@ -460,7 +468,11 @@ class AgentLoopOrchestrator:
         if isinstance(args, ApplyPatchArgs):
             paths = extract_patch_paths(args.patch)
             if not paths:
-                return "Error: patch contains no recognizable file paths (---/+++ headers).", False, None
+                return (
+                    "Error: patch contains no recognizable file paths (---/+++ headers).",
+                    False,
+                    None,
+                )
             check_scope(config.policy, agent, paths, 0, task_scope=scope)
             b64 = base64.b64encode(args.patch.encode("utf-8")).decode("ascii")
             check_res = await self.runner.exec(
@@ -544,17 +556,33 @@ class AgentLoopOrchestrator:
 
         if isinstance(args, DiffArgs):
             diff_text = await self.runner.diff()
+            stat_cmd = "git diff --cached --stat --no-ext-diff"
             if args.path.strip():
                 res = await self.runner.exec(
                     f"git diff --cached --no-ext-diff -- {shlex.quote(args.path.strip())}"
                 )
                 diff_text = res.stdout.decode(errors="replace")
-            if len(diff_text) > MAX_TOOL_OUTPUT:
-                diff_text = (
-                    diff_text[:MAX_TOOL_OUTPUT]
-                    + f"\n... [truncated {len(diff_text) - MAX_TOOL_OUTPUT} chars]"
+                stat_cmd += " -- " + shlex.quote(args.path.strip())
+            if not diff_text.strip():
+                return "(no changes yet)", False, None
+            stat = (await self.runner.exec(stat_cmd)).stdout.decode(errors="replace").strip()
+            # Generated artifacts (e.g. a 226K-char bookmarklet) produce single huge lines.
+            # Show a bounded view so inspecting the diff cannot exhaust the run budget.
+            lines = []
+            for line in diff_text.splitlines():
+                if len(line) > MAX_DIFF_LINE_CHARS:
+                    line = (
+                        line[:MAX_DIFF_LINE_CHARS]
+                        + f" ... [{len(line) - MAX_DIFF_LINE_CHARS} more chars on this line]"
+                    )
+                lines.append(line)
+            body = "\n".join(lines)
+            if len(body) > MAX_DIFF_OUTPUT:
+                body = (
+                    body[:MAX_DIFF_OUTPUT]
+                    + f"\n... [truncated {len(body) - MAX_DIFF_OUTPUT} chars]"
                 )
-            return diff_text or "(no changes yet)", False, None
+            return f"Diff stat:\n{stat}\n\n{body}", False, None
 
         raise ValueError(f"Unsupported tool: {call.name}")
 
@@ -628,6 +656,124 @@ class AgentLoopOrchestrator:
         command_ledger: list[CommandRecord] = []
         commands_after_last_edit: list[CommandRecord] = []
         attempts: list[dict[str, Any]] = []
+
+        async def salvage(reason: str) -> AgentProposal | None:
+            """Budget ran out. If the workspace already holds a verified, substantive change,
+            let the Completion Gate decide on observed evidence instead of discarding the work.
+            The gate itself is unchanged: diff, scope, verify on the changed tree."""
+            if edits_made <= 0:
+                return None
+            successful = [c for c in commands_after_last_edit if c.exit_code == 0]
+            observed = (
+                successful[-1]
+                if successful
+                else (commands_after_last_edit[-1] if commands_after_last_edit else None)
+            )
+            evidence_text = (
+                f"Observed `{observed.command}` exit {observed.exit_code}: "
+                + observed.output_excerpt[-600:]
+                if observed
+                else "Repository verification executed by the Completion Gate on the changed tree."
+            )
+            criteria_evidence = {
+                c.id: evidence_text
+                for c in contract.acceptance_criteria
+                if c.required and c.source != "policy"
+            }
+            finish_args = FinishArgs(
+                summary=(
+                    f"{agent} produced changes before the {reason}. "
+                    "Result accepted only because the Completion Gate verified the changed tree."
+                ),
+                confidence=0.7,
+                criteria_evidence=criteria_evidence,
+                task_key=task.key if task else None,
+            )
+            attempt_num = len(attempts) + 1
+            outcome = await evaluate_completion_gate(
+                attempt=attempt_num,
+                agent=agent,
+                contract=contract,
+                finish_args=finish_args,
+                runner=self.runner,
+                config=config,
+                scope=scope,
+                task_key=task.key if task else None,
+                edits_made=edits_made,
+                commands_after_last_edit=commands_after_last_edit,
+            )
+            attempt_dict = {
+                **outcome.attempt_record.model_dump(mode="json"),
+                "trigger": "budget_exhausted_auto_gate",
+                "reason": reason[:500],
+            }
+            attempts.append(attempt_dict)
+            if not outcome.accepted:
+                last_rejection_reasons[:] = list(outcome.reasons)
+                if journal:
+                    await journal(
+                        "finish_rejected",
+                        {
+                            "attempt": attempt_num,
+                            "agent": agent,
+                            "trigger": "budget_exhausted_auto_gate",
+                        },
+                        {"attempt": attempt_dict},
+                        0,
+                    )
+                return None
+            evidence = {
+                "criteria_evidence": criteria_evidence,
+                "files_changed": sorted(outcome.changes.keys()),
+                "diff_lines": outcome.diff_lines,
+                "verify_status": outcome.verify_status,
+                "auto_gated": True,
+                "verify_commands": [
+                    {
+                        "command": log.command,
+                        "exit_code": log.exit_code,
+                        "output_excerpt": log.output[-1200:]
+                        if len(log.output) > 1200
+                        else log.output,
+                    }
+                    for log in outcome.verify_logs
+                ],
+                "commands_run": [c.model_dump(mode="json") for c in command_ledger[-12:]],
+            }
+            if journal:
+                await journal(
+                    "finish_accepted",
+                    {
+                        "attempt": attempt_num,
+                        "agent": agent,
+                        "trigger": "budget_exhausted_auto_gate",
+                    },
+                    {"attempt": attempt_dict, "evidence": evidence},
+                    0,
+                )
+            report = _build_evidence_report(
+                agent,
+                finish_args,
+                patch=outcome.patch,
+                changes=outcome.changes,
+                verify_status=outcome.verify_status,
+                task=task,
+                command_ledger=command_ledger,
+            )
+            return AgentProposal(
+                report=report,
+                snapshot=outcome.snapshot,
+                patch=outcome.patch,
+                changes=outcome.changes,
+                file_modes=outcome.file_modes,
+                steps=steps,
+                model=last_model,
+                contract=contract.model_dump(mode="json"),
+                attempts=tuple(attempts),
+                evidence=evidence,
+                model_warning=caps.warning,
+            )
+
         finish_rejections = 0
         no_tool_turns = 0
         llm_turns = 0
@@ -663,18 +809,24 @@ class AgentLoopOrchestrator:
                     }
                 )
             total_chars = sum(len(str(m.get("content") or "")) for m in messages)
-            if total_chars > 60_000:
-                messages = compact_messages(messages)
+            if total_chars > 40_000:
+                messages = compact_messages(messages, keep_tail=8, max_tail_tool_chars=3000)
 
-            turn = await self.router.chat(
-                tenant_id,
-                messages,
-                tools=tools,
-                preferred_model=model,
-                byok=byok,
-                token_budget=self.token_budget - usage.tokens,
-                usage=usage,
-            )
+            try:
+                turn = await self.router.chat(
+                    tenant_id,
+                    messages,
+                    tools=tools,
+                    preferred_model=model,
+                    byok=byok,
+                    token_budget=self.token_budget - usage.tokens,
+                    usage=usage,
+                )
+            except TokenBudgetExceeded as exc:
+                salvaged = await salvage("token budget exhausted: " + str(exc))
+                if salvaged is not None:
+                    return salvaged
+                raise
             last_model = turn.model
             if journal:
                 await journal(
@@ -716,6 +868,9 @@ class AgentLoopOrchestrator:
 
             for call in turn.tool_calls:
                 if steps >= loop_limit:
+                    salvaged = await salvage("step budget exhausted")
+                    if salvaged is not None:
+                        return salvaged
                     raise CompletionGateError(
                         f"Agent step budget ({self.max_steps}) exhausted before passing the Completion Gate "
                         f"(edits_made={edits_made}, finish_attempts={len(attempts)})."
@@ -768,7 +923,9 @@ class AgentLoopOrchestrator:
                                 }
                                 for log in outcome.verify_logs
                             ],
-                            "commands_run": [c.model_dump(mode="json") for c in command_ledger[-12:]],
+                            "commands_run": [
+                                c.model_dump(mode="json") for c in command_ledger[-12:]
+                            ],
                         }
                         if journal:
                             await journal(
@@ -845,6 +1002,12 @@ class AgentLoopOrchestrator:
                 if cmd_rec is not None:
                     command_ledger.append(cmd_rec)
                     commands_after_last_edit.append(cmd_rec)
+                    if edits_made > 0 and cmd_rec.exit_code == 0:
+                        output += (
+                            "\n\nIf this confirms the acceptance criteria, call finish now with "
+                            "criteria_evidence citing the observed command output. Do not spend "
+                            "turns re-reading diffs of generated files."
+                        )
                 if journal:
                     await journal(
                         "tool_call",
@@ -860,6 +1023,9 @@ class AgentLoopOrchestrator:
                     }
                 )
 
+        salvaged = await salvage("step budget exhausted")
+        if salvaged is not None:
+            return salvaged
         raise CompletionGateError(
             f"Agent exhausted step budget ({self.max_steps}) without passing the Completion Gate "
             f"(edits_made={edits_made}, finish_attempts={len(attempts)})."
