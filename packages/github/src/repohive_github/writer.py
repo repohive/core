@@ -65,6 +65,27 @@ def pr_title(value: str) -> str:
     return cut.rstrip(" ,;:.") + "…"
 
 
+def _github_error_detail(response: httpx.Response) -> str:
+    """Summarize a GitHub error body: its message plus any per-field errors."""
+    try:
+        data = response.json()
+    except ValueError:
+        return response.text[:300].strip()
+    if not isinstance(data, dict):
+        return response.text[:300].strip()
+    parts = [str(data["message"])] if data.get("message") else []
+    for err in data.get("errors") or []:
+        if isinstance(err, dict):
+            text = err.get("message") or " ".join(
+                str(err[k]) for k in ("resource", "field", "code") if err.get(k)
+            )
+        else:
+            text = str(err)
+        if text:
+            parts.append(str(text))
+    return "; ".join(parts)[:500]
+
+
 class GitHubWriteGate:
     """One instance per trusted run. Service callbacks check current opt-in and actor authority."""
 
@@ -143,7 +164,19 @@ class GitHubWriteGate:
             )
         else:
             log.info("github.write.response", status=response.status_code)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            # Surface GitHub's explanation (message and errors) in the run error.
+            detail = _github_error_detail(response)
+            if not detail:
+                raise
+            base_msg = exc.args[0] if exc.args else str(exc)
+            raise httpx.HTTPStatusError(
+                f"{base_msg}: GitHub says {detail}",
+                request=exc.request,
+                response=exc.response,
+            ) from exc
         return response.json() if response.content else None
 
     async def commit_files(

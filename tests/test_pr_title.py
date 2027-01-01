@@ -100,3 +100,63 @@ def test_open_pr_token_can_read_contents():
     pull_tokens = [p for p in issued if p.get("pull_requests") == "write"]
     assert pull_tokens, issued
     assert all(p.get("contents") == "read" for p in pull_tokens), pull_tokens
+
+
+def test_write_errors_include_github_response_message():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    import httpx
+    import pytest
+    from repohive_contracts import FixReport, RepoEnvironment, RepoPolicy
+    from repohive_github.reader import GitHubBaseReader, RepoAccess
+    from repohive_github.writer import GitHubWriteGate
+    from repohive_policy import BaseConfiguration
+
+    def github(req):
+        return httpx.Response(
+            422,
+            json={
+                "message": "Validation Failed",
+                "errors": [
+                    {
+                        "resource": "PullRequest",
+                        "code": "custom",
+                        "message": "not all refs are readable",
+                    }
+                ],
+            },
+        )
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(github), base_url="https://api.github.com"
+        ) as client:
+            tokens = AsyncMock()
+            tokens.get.return_value.value = "test"
+            reader = GitHubBaseReader(RepoAccess(client, tokens, 1, 9, "acme/repo"), "a" * 40)
+            gate = GitHubWriteGate(
+                reader,
+                BaseConfiguration(
+                    "a" * 40,
+                    RepoPolicy.model_validate(
+                        {"agents": {"fix": {"enabled": True, "allow": ["**"]}}}
+                    ),
+                    RepoEnvironment(),
+                    {},
+                ),
+                "fix",
+                FixReport(
+                    summary="Fix", confidence=1, files_changed=[], patch="", verification="passed"
+                ),
+                uuid4(),
+                AsyncMock(return_value=True),
+            )
+            with pytest.raises(httpx.HTTPStatusError) as info:
+                await gate._write("POST", "/pulls", "pull_requests", {})
+            assert info.value.response.status_code == 422
+            assert "Validation Failed" in str(info.value)
+            assert "not all refs are readable" in str(info.value)
+
+    asyncio.run(run())
