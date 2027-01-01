@@ -46,6 +46,25 @@ def scan(text: str) -> None:
         raise PermissionError("Possible secret in proposed write")
 
 
+GITHUB_TITLE_LIMIT = 256
+
+
+def pr_title(value: str) -> str:
+    """GitHub rejects pull request titles longer than 256 characters with 422.
+
+    Agent summaries are free-form and routinely exceed that, so use the first
+    line and shorten it on a word boundary. The full summary stays in the body.
+    """
+    first = next((line.strip() for line in value.splitlines() if line.strip()), "")
+    first = " ".join(first.split())
+    if len(first) <= GITHUB_TITLE_LIMIT:
+        return first or "RepoHive changes"
+    cut = first[: GITHUB_TITLE_LIMIT - 1]
+    if " " in cut[GITHUB_TITLE_LIMIT // 2 :]:
+        cut = cut[: cut.rfind(" ")]
+    return cut.rstrip(" ,;:.") + "…"
+
+
 class GitHubWriteGate:
     """One instance per trusted run. Service callbacks check current opt-in and actor authority."""
 
@@ -109,7 +128,15 @@ class GitHubWriteGate:
             json=payload,
             headers=await self.access.headers(**{permission: "write"}),
         )
-        log.info("github.write.response", status=response.status_code)
+        if response.status_code >= 400:
+            # GitHub explains 422s (e.g. title too long, invalid base) in the body.
+            log.warning(
+                "github.write.response",
+                status=response.status_code,
+                body=response.text[:500],
+            )
+        else:
+            log.info("github.write.response", status=response.status_code)
         response.raise_for_status()
         return response.json() if response.content else None
 
@@ -215,7 +242,7 @@ class GitHubWriteGate:
                 {
                     "head": self.branch,
                     "base": base,
-                    "title": self.clean(title),
+                    "title": pr_title(self.clean(title)),
                     "body": self.clean(body),
                 },
             )
@@ -275,7 +302,7 @@ class GitHubWriteGate:
             "PATCH",
             f"/pulls/{number}",
             "pull_requests",
-            {"title": self.clean(title), "body": self.clean(body)},
+            {"title": pr_title(self.clean(title)), "body": self.clean(body)},
         )
 
     async def comment(self, number: int, body: str) -> dict:
