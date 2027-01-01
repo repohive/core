@@ -11,7 +11,7 @@ from uuid import UUID
 from pydantic import TypeAdapter
 from repohive_agents import AGENTS, AgentLoopOrchestrator, ApprovedTask
 from repohive_agents.definition import writes_code
-from repohive_agents.orchestrator import verify_proposal
+from repohive_agents.orchestrator import is_substantive_patch, verify_proposal
 from repohive_billing import UsageMeter, admit_run
 from repohive_contracts import AgentName, RepoEnvironment, RepoPolicy, RunStatus
 from repohive_contracts.workflow import JournalSeq, RunRef
@@ -23,6 +23,7 @@ from repohive_db import (
     PlanItem,
     Repository,
     RunStep,
+    WebhookDelivery,
     WorkspaceSettings,
     WriteActionReceipt,
     tenant_has_byok,
@@ -225,6 +226,10 @@ class AgentActivities:
         lease = self.leases[ref]
         async with self.db.tenant_session(ref.tenant_id) as s:
             run = await run_row(s, ref)
+            if run.delivery_id is not None:
+                delivery = await s.get(WebhookDelivery, run.delivery_id)
+                if delivery is not None and delivery.status == "queued":
+                    delivery.status = "running"
             task = await self._task(s, run)
             context = (await get_step(s, ref, JournalSeq.DISPATCH)).input
             byok = (await get_step(s, ref, JournalSeq.BASE_POLICY)).output["byok"]
@@ -269,6 +274,10 @@ class AgentActivities:
                 changes=proposal.changes,
                 file_modes=proposal.file_modes,
                 model=used_model,
+                contract=proposal.contract,
+                attempts=list(proposal.attempts),
+                evidence=proposal.evidence,
+                model_warning=proposal.model_warning,
             )
         except BaseException as exc:
             err_cls = type(exc).__name__
@@ -309,9 +318,26 @@ class AgentActivities:
             proposal = (await get_step(s, ref, JournalSeq.PROPOSAL)).output
             agent = run.agent
         if writes_code(AGENTS[agent]):
-            status, results = await verify_proposal(
-                lease.runner, lease.config, proposal["snapshot"]
-            )
+            patch_str = str(proposal.get("patch") or (proposal.get("report") or {}).get("patch") or "")
+            changes_map = proposal.get("changes") or {}
+            ok_patch, patch_reason = is_substantive_patch(patch_str)
+            if not changes_map or not ok_patch:
+                status = "failed"
+                results = [
+                    type(
+                        "_GateFail",
+                        (),
+                        {
+                            "command": "completion_gate:substantive_diff",
+                            "exit_code": 1,
+                            "output": patch_reason or "No modified files in proposal.",
+                        },
+                    )()
+                ]
+            else:
+                status, results = await verify_proposal(
+                    lease.runner, lease.config, proposal["snapshot"]
+                )
         else:
             # Read-only agents never change the tree, so repository checks describe the
             # existing code rather than the proposal. Skip them and let the write gate post.
@@ -462,6 +488,21 @@ class AgentActivities:
                         head_sha=pushed_commit or gate._commit,
                     )
                 )
+                if number and pr_html and run.agent in {"fix", "build", "bump_deps"}:
+                    changed_files = sorted((proposal.get("changes") or {}).keys())
+                    files_bullet = ", ".join(f"`{p}`" for p in changed_files[:10])
+                    if len(changed_files) > 10:
+                        files_bullet += f" (+{len(changed_files) - 10} more)"
+                    issue_note = (
+                        f"RepoHive `{run.agent}` opened PR #{pr_num}: {pr_html}\n\n"
+                        f"**Summary:** {gate.report.summary}\n"
+                        f"**Files changed ({len(changed_files)}):** {files_bullet or 'none'}\n"
+                        f"**Verification:** {verification}"
+                    )
+                    try:
+                        await gate.comment(number, issue_note)
+                    except Exception:
+                        pass
             elif kind == "update_rebased_pr":
                 target_ref = await gate.update_rebased_pr(number, context["head_sha"])
                 receipts.append(
@@ -677,6 +718,17 @@ class AgentActivities:
             usage["cost_usd"] = Decimal(usage.get("cost_usd", 0))
             await UsageMeter(s).record(run.id, "final", runs=1, sandbox_seconds=seconds, **usage)
             run.status, run.finished_at = RunStatus(status), now
+            if run.delivery_id is not None:
+                delivery = await s.get(WebhookDelivery, run.delivery_id)
+                if delivery is not None:
+                    if status == "DONE":
+                        delivery.status = "processed"
+                        delivery.error_message = None
+                    elif status == "FAILED":
+                        delivery.status = "failed"
+                        delivery.error_message = (error_message or run.error_message or "Run failed")[:500]
+                    elif status == "CANCELED":
+                        delivery.status = "canceled"
 
             if status == "FAILED":
                 final_cls = error_class or run.error_class or (

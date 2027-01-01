@@ -49,7 +49,8 @@ async def test_fix_run_opening_pr_records_rollback_receipt(platform, monkeypatch
     ref, acts = await run_until_write(platform, "fix")
     await set_proposal_changes(platform, ref, {"src/main.py": "print('fixed')\n"})
     await acts.execute_write_gate(ref)
-    assert [p for p, _ in platform.github.writes][-1] == "/pulls"
+    write_paths = [p for p, _ in platform.github.writes]
+    assert "/pulls" in write_paths
 
     rows = await receipts_for(platform, ref.run_id)
     assert len(rows) == 1

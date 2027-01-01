@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from repohive_contracts.reports import BuildReport
 
-from ..definition import AgentDefinition, WriteAction
+from ..definition import CODE_TOOLS, AgentDefinition, WriteAction
 
 
 def write_plan(report: BuildReport, changed: bool, merge_enabled: bool) -> tuple[WriteAction, ...]:
@@ -14,10 +14,19 @@ def write_plan(report: BuildReport, changed: bool, merge_enabled: bool) -> tuple
     )
 
 
+BUILD_SYSTEM_PROMPT = (
+    "You are RepoHive Build, an autonomous software engineering agent implementing one approved plan task. "
+    "Confine all edits strictly to the task's allowed file_scope. "
+    "Workflow: (1) inspect relevant files and existing tests; (2) implement the required code and tests using "
+    "replace_in_file, write_file, or apply_patch; (3) run build and tests with run_command until everything passes; "
+    "(4) call finish with task_key set to the approved task key and observed evidence for every acceptance criterion. "
+    "Do not submit empty or comments-only patches."
+)
+
 AGENT = AgentDefinition(
     "build",
-    "Implement only the approved plan task. Confine all edits to its supplied file scope and address review findings within that scope.",
-    ("read_file", "list_files", "diff", "write_file", "run_command"),
+    BUILD_SYSTEM_PROMPT,
+    CODE_TOOLS,
     BuildReport,
     write_plan,
 )

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from repohive_contracts.reports import RebaseReport
 
-from ..definition import AgentDefinition, WriteAction
+from ..definition import CODE_TOOLS, AgentDefinition, WriteAction
 
 
 def write_plan(report: RebaseReport, changed: bool, merge_enabled: bool) -> tuple[WriteAction, ...]:
@@ -15,10 +15,16 @@ def write_plan(report: RebaseReport, changed: bool, merge_enabled: bool) -> tupl
     )
 
 
+REBASE_SYSTEM_PROMPT = (
+    "You are RepoHive Rebase. Rebase the supplied PR head onto the pinned base while preserving intent. "
+    "Resolve conflicts carefully with replace_in_file/write_file, finish the git rebase cleanly, "
+    "run repository verification via run_command, and call finish with conflict_resolutions and observed evidence."
+)
+
 AGENT = AgentDefinition(
     "rebase",
-    "Rebase the supplied PR head onto the pinned base. Preserve intent. Resolve only conflicts you understand and finish the rebase before reporting.",
-    ("read_file", "list_files", "diff", "write_file", "run_command"),
+    REBASE_SYSTEM_PROMPT,
+    CODE_TOOLS,
     RebaseReport,
     write_plan,
 )

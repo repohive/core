@@ -13,7 +13,7 @@ from litellm import ModelResponse
 from pydantic import SecretStr
 from repohive_agents import AGENTS, AgentLoopOrchestrator
 from repohive_agents.orchestrator import default_skill
-from repohive_contracts import FixReport, RepoEnvironment, RepoPolicy, TriageReport
+from repohive_contracts import RepoEnvironment, RepoPolicy, TriageReport
 from repohive_llm import LLMRouter, TokenBudgetExceeded, Usage
 from repohive_policy import BaseConfiguration
 from repohive_sandbox import LocalTestSandboxDriver, ZeroCredentialGuard
@@ -89,13 +89,19 @@ async def test_real_checkout_and_cleanup(runner, checkout, monkeypatch):
 
 
 async def test_tool_loop_verifies_real_tree_and_proposes_pr(runner, checkout):
-    report = FixReport(
-        summary="correct x", confidence=0.9, patch="", files_changed=[], verification="skipped"
-    )
     complete = AsyncMock(
         side_effect=[
             response(tool=("write_file", {"path": "app.py", "content": "x = 1\n"})),
-            response(report.model_dump_json()),
+            response(
+                tool=(
+                    "finish",
+                    {
+                        "summary": "correct x",
+                        "confidence": 0.9,
+                        "criteria_evidence": {},
+                    },
+                )
+            ),
         ]
     )
     router = LLMRouter(
@@ -252,9 +258,19 @@ async def test_agent_plans_against_real_git_tree(name, fields, actions, agent_ch
 
     source, sha, head = agent_checkout
     report = AGENTS[name].report.model_validate(dict(summary="Summary", confidence=1, **fields))
-    responses = [response(report.model_dump_json())]
-    if name in {"build", "bump_deps"}:
-        responses.insert(0, response(tool=("write_file", {"path": "app.py", "content": "x = 2\n"})))
+    if name in {"build", "bump_deps", "rebase"}:
+        finish_payload = {"summary": "Summary", "confidence": 1, "criteria_evidence": {}}
+        if name == "build":
+            finish_payload["task_key"] = "t1"
+        elif name == "bump_deps":
+            finish_payload["upgrades"] = fields["upgrades"]
+        elif name == "rebase":
+            finish_payload["conflict_resolutions"] = fields["conflict_resolutions"]
+        responses = [response(tool=("finish", finish_payload))]
+        if name in {"build", "bump_deps"}:
+            responses.insert(0, response(tool=("write_file", {"path": "app.py", "content": "x = 2\n"})))
+    else:
+        responses = [response(report.model_dump_json())]
     policy = RepoPolicy.model_validate(
         {"agents": {name: {"enabled": True, "allow": ["app.py"]}}, "verify": {"commands": ["true"]}}
     )

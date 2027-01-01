@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from repohive_contracts.reports import ReviewReport
 
-from ..definition import AgentDefinition, WriteAction
+from ..definition import READ_ONLY_TOOLS, AgentDefinition, WriteAction
 
 
 def write_plan(report: ReviewReport, changed: bool, merge_enabled: bool) -> tuple[WriteAction, ...]:
@@ -15,7 +15,7 @@ def write_plan(report: ReviewReport, changed: bool, merge_enabled: bool) -> tupl
 AGENT = AgentDefinition(
     "review",
     "Review the proposed changes against their base. Identify concrete correctness, isolation and regression risks. Attach each finding to a changed file and line.",
-    ("read_file", "list_files", "diff"),
+    READ_ONLY_TOOLS,
     ReviewReport,
     write_plan,
 )

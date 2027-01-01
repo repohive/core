@@ -1,3 +1,6 @@
-# Rebase
+# Rebase Playbook
 
-Use git status to inspect conflicts. Compare both sides before editing. Run git add and GIT_EDITOR=true git rebase --continue for resolved conflicts. Summarize resolutions for a fresh review.
+1. Check git status and conflict markers using `run_command` or `read_file`.
+2. Resolve conflicts cleanly while preserving the PR's intent, stage resolved files, and complete `git rebase --continue`.
+3. Run repository tests via `run_command` to verify the rebased tree.
+4. Call `finish` with `conflict_resolutions` and observed evidence.

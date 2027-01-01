@@ -8,6 +8,7 @@ import pytest
 from conftest import BASE, HEAD
 from litellm import ModelResponse
 from pydantic import SecretStr
+from repohive_agents import CompletionGateError
 from repohive_contracts import FixReport, Plan, ReviewReport, TriageReport
 from repohive_db import Repository, Tenant
 from repohive_llm import LLMRouter, ProviderKeyVault
@@ -31,6 +32,7 @@ class Runner:
         self.clone = None
         self.verify_code = 0
         self.scrub_code = 0
+        self.files = {"src/main.py": "print('old')\n"}
 
     async def start(self, config):
         assert config.timeout_seconds == 120
@@ -52,12 +54,24 @@ class Runner:
             return Result(0, b"", b"")
         if command == "git write-tree":
             return Result(0, ("c" * 40).encode(), b"")
-        if command == "git ls-files":
+        if command.startswith("git ls-files --stage -- "):
+            return Result(0, b"100644 " + b"a" * 40 + b" 0\tsrc/main.py\n", b"")
+        if command.startswith("git ls-files"):
             return Result(0, b"src/main.py", b"")
-        assert command.startswith("git diff --quiet")
+        if command.startswith("git diff --cached --no-renames --numstat -z"):
+            return Result(0, b"1\t1\tsrc/main.py\0", b"")
+        assert command.startswith("git diff --quiet"), f"Unexpected command: {command}"
         return Result(0, b"", b"")
 
+    async def read_file(self, path):
+        return self.files[path]
+
+    async def write_file(self, path, content):
+        self.files[path] = content
+
     async def diff(self):
+        if self.files.get("src/main.py") != "print('old')\n":
+            return "--- a/src/main.py\n+++ b/src/main.py\n@@ -1 +1 @@\n-print('old')\n+print('fixed')\n"
         return ""
 
     async def stop(self):
@@ -117,7 +131,62 @@ async def setup_run(platform, *, approval=False, byok=False, agent="triage"):
         report = ReviewReport(
             summary="Reviewed @maintainer", confidence=1, findings=[], verdict="approve"
         )
-    complete = AsyncMock(side_effect=[completion_response(), completion_response(report)])
+    if agent == "fix":
+        write_resp = ModelResponse(
+            model="gpt-4o-mini",
+            choices=[
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call-w",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps(
+                                        {"path": "src/main.py", "content": "print('fixed')\n"}
+                                    ),
+                                },
+                            }
+                        ],
+                    }
+                }
+            ],
+            usage={"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+        )
+        finish_resp = ModelResponse(
+            model="gpt-4o-mini",
+            choices=[
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call-f",
+                                "type": "function",
+                                "function": {
+                                    "name": "finish",
+                                    "arguments": json.dumps(
+                                        {
+                                            "summary": "Fixed addition",
+                                            "confidence": 1.0,
+                                            "criteria_evidence": {},
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    }
+                }
+            ],
+            usage={"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+        )
+        complete = AsyncMock(side_effect=[write_resp, finish_resp, finish_resp, finish_resp])
+    else:
+        complete = AsyncMock(side_effect=[completion_response(), completion_response(report)])
     router = LLMRouter(
         ["gpt-4o-mini"],
         key_resolver=vault.resolve,
@@ -259,7 +328,7 @@ async def test_workflow_offline(platform, monkeypatch, failure):
     async with asyncio.timeout(5):
         if failure:
             with pytest.raises(
-                {"verify": ApplicationError, "cancel": asyncio.CancelledError, "llm": RuntimeError}[
+                {"verify": (ApplicationError, CompletionGateError), "cancel": asyncio.CancelledError, "llm": RuntimeError}[
                     failure
                 ]
             ):
@@ -354,11 +423,9 @@ async def test_code_writing_fix_still_requires_passing_verification(platform):
     await acts.fetch_base_policy(ref)
     await acts.provision_sandbox_and_clone(ref)
     try:
-        await acts.run_agent_loop(ref)
-        assert await acts.run_verify_commands(ref) == "failed"
+        with pytest.raises(CompletionGateError):
+            await acts.run_agent_loop(ref)
         assert "make test" in runner.commands
-        with pytest.raises(PermissionError):
-            await acts.execute_write_gate(ref)
     finally:
         await acts.cleanup_sandbox(ref)
     assert not platform.github.writes

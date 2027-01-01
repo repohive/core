@@ -7,6 +7,25 @@ from typing import Literal
 from repohive_contracts.core import AgentName
 from repohive_contracts.reports import AgentReportBase
 
+CODE_TOOLS: tuple[str, ...] = (
+    "list_files",
+    "search_files",
+    "read_file",
+    "replace_in_file",
+    "write_file",
+    "apply_patch",
+    "run_command",
+    "diff",
+    "finish",
+)
+
+READ_ONLY_TOOLS: tuple[str, ...] = (
+    "list_files",
+    "search_files",
+    "read_file",
+    "diff",
+)
+
 
 @dataclass(frozen=True)
 class WriteAction:
@@ -42,8 +61,8 @@ class AgentDefinition[T: AgentReportBase]:
 
 
 def writes_code(spec: AgentDefinition) -> bool:
-    """Code-writing agents edit the checkout, so their result must pass repository verification."""
-    return "write_file" in spec.tools
+    """Code-writing agents edit the checkout, so their result must pass the completion gate."""
+    return "write_file" in spec.tools or "finish" in spec.tools
 
 
 def patch_pr(

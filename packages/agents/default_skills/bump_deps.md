@@ -1,3 +1,6 @@
-# Bump Deps
+# Bump Deps Playbook
 
-Use the repository's package manager. Identify old and new versions from manifests. Cite migration changes and group compatible upgrades into a single PR.
+1. Inspect dependency manifests and lockfiles, then apply the requested version pins.
+2. Regenerate lockfiles and fix any compatibility breakage within scope.
+3. Run build and tests via `run_command` until all checks pass.
+4. Call `finish` with `upgrades`, `breakages_fixed`, `changelog_notes`, and observed evidence.

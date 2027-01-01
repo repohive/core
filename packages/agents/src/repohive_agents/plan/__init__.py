@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from repohive_contracts.reports import PlanReport
 
-from ..definition import AgentDefinition, WriteAction
+from ..definition import READ_ONLY_TOOLS, AgentDefinition, WriteAction
 
 
 def write_plan(report: PlanReport, changed: bool, merge_enabled: bool) -> tuple[WriteAction, ...]:
@@ -29,7 +29,7 @@ PLAN_SYSTEM_PROMPT = (
 AGENT = AgentDefinition(
     "plan",
     PLAN_SYSTEM_PROMPT,
-    ("read_file", "list_files", "diff"),
+    READ_ONLY_TOOLS,
     PlanReport,
     write_plan,
 )
