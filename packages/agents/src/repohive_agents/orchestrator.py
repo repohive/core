@@ -249,7 +249,7 @@ class AgentLoopOrchestrator:
         router: LLMRouter,
         runner: SandboxRunner,
         *,
-        max_steps: int = 40,
+        max_steps: int = 80,
         token_budget: int = DEFAULT_RUN_TOKEN_BUDGET,
         max_seconds: int = 1800,
         max_finish_rejections: int = 3,
@@ -594,7 +594,10 @@ class AgentLoopOrchestrator:
             + "- Use ONLY the supplied tools. Do NOT reply with prose saying you finished — "
             + "you MUST edit files, verify them with run_command, and call the finish tool.\n"
             + "- The finish tool is gated: it rejects empty/comment-only diffs, failing verify commands, "
-            + "policy violations, and missing criteria_evidence."
+            + "policy violations, and missing criteria_evidence.\n"
+            + "- Be focused and efficient: read ONLY source and test files directly relevant to the task "
+            + "(avoid reading large generated artifacts like dist/* or compiled bundles unless strictly needed). "
+            + "Move promptly from inspection to editing, running tests, and calling finish."
         )
         if task:
             system += f"\nApproved task: {task.key}. Allowed paths: {json.dumps(scope)}"
@@ -613,10 +616,38 @@ class AgentLoopOrchestrator:
         attempts: list[dict[str, Any]] = []
         finish_rejections = 0
         no_tool_turns = 0
+        llm_turns = 0
+        nudged_no_edits = False
+        nudged_low_budget = False
         last_rejection_reasons: list[str] = []
 
         while steps < loop_limit:
             steps += 1
+            llm_turns += 1
+            remaining_steps = loop_limit - steps
+            if llm_turns >= 6 and edits_made == 0 and not nudged_no_edits:
+                nudged_no_edits = True
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Progress check: you have used {llm_turns} turns with 0 file edits so far "
+                            f"({remaining_steps} steps remaining). Stop reading extra files and start "
+                            "implementing the code and test changes now using replace_in_file or write_file."
+                        ),
+                    }
+                )
+            elif remaining_steps <= 12 and not nudged_low_budget:
+                nudged_low_budget = True
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Budget warning: only {remaining_steps} steps remain. Finish your edits, "
+                            "run verification commands with run_command, and call finish now."
+                        ),
+                    }
+                )
             total_chars = sum(len(str(m.get("content") or "")) for m in messages)
             if total_chars > 60_000:
                 messages = compact_messages(messages)

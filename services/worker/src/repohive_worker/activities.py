@@ -243,6 +243,8 @@ class AgentActivities:
 
         async def journal(kind, inputs, output, tokens):
             nonlocal seq
+            if seq >= JournalSeq.PROPOSAL - 1:
+                return
             seq += 1
             async with self.db.tenant_session(ref.tenant_id) as s:
                 await save_step(s, ref, seq, kind, output, inputs, tokens)
