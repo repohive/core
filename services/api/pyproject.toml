@@ -13,6 +13,7 @@ dependencies = [
     "repohive-contracts",
     "repohive-db",
     "repohive-github",
+    "repohive-llm",
     "repohive-observability",
     "repohive-policy",
     "sqlalchemy>=2",
