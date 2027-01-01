@@ -31,6 +31,57 @@
         "title": "AcceptInviteResponseDTO",
         "type": "object"
       },
+      "AgentEntitlementDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/AgentName"
+          },
+          "allowed": {
+            "title": "Allowed",
+            "type": "boolean"
+          },
+          "feature_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feature Key"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "required_plan": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Required Plan"
+          }
+        },
+        "required": [
+          "agent",
+          "allowed"
+        ],
+        "title": "AgentEntitlementDTO",
+        "type": "object"
+      },
       "AgentName": {
         "enum": [
           "triage",
@@ -132,6 +183,28 @@
             "title": "Base Sha",
             "type": "string"
           },
+          "error_class": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Class"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
           "finished_at": {
             "anyOf": [
               {
@@ -148,6 +221,28 @@
             "format": "uuid",
             "title": "Id",
             "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "pr_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Url"
           },
           "repo_id": {
             "format": "uuid",
@@ -384,9 +479,50 @@
             "title": "Decision",
             "type": "string"
           },
+          "decision_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision Note"
+          },
           "diff_summary": {
             "title": "Diff Summary",
             "type": "string"
+          },
+          "files_changed": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Files Changed",
+            "type": "array"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "patch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Patch"
           },
           "repo_full_name": {
             "title": "Repo Full Name",
@@ -401,6 +537,17 @@
             "format": "uuid",
             "title": "Run Id",
             "type": "string"
+          },
+          "small_model_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Small Model Warning"
           },
           "status": {
             "$ref": "#/components/schemas/RunStatus"
@@ -705,6 +852,35 @@
         "title": "BillingCheckout",
         "type": "object"
       },
+      "BoardUpdateInput": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_run_next": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Run Next"
+          },
+          "issue_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue Title"
+          }
+        },
+        "title": "BoardUpdateInput",
+        "type": "object"
+      },
       "CheckoutInput": {
         "additionalProperties": false,
         "properties": {
@@ -961,6 +1137,62 @@
         "title": "CreateAlertChannelInput",
         "type": "object"
       },
+      "CreateBoardTaskInput": {
+        "additionalProperties": false,
+        "properties": {
+          "depends_on": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Depends On",
+            "type": "array"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "file_scope": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "File Scope",
+            "type": "array"
+          },
+          "key": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key"
+          },
+          "title": {
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "file_scope"
+        ],
+        "title": "CreateBoardTaskInput",
+        "type": "object"
+      },
       "CreateInviteInput": {
         "additionalProperties": false,
         "properties": {
@@ -1180,6 +1412,17 @@
             "title": "Auto Merge Paths",
             "type": "array"
           },
+          "base_image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Image"
+          },
           "deny_paths": {
             "items": {
               "type": "string"
@@ -1191,6 +1434,44 @@
             "default": true,
             "title": "Dry Run",
             "type": "boolean"
+          },
+          "environment_json": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Environment Json"
+          },
+          "network_allowlist": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Network Allowlist"
+          },
+          "policy_json": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Json"
           },
           "self_dogfood": {
             "default": false,
@@ -1208,11 +1489,28 @@
             ],
             "title": "Setup Command"
           },
+          "setup_commands": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Setup Commands"
+          },
           "stack_preset": {
             "default": "python-uv",
             "enum": [
               "python-uv",
+              "node-npm",
               "node-pnpm",
+              "node-yarn",
+              "node-bun",
               "go",
               "rust",
               "custom"
@@ -1226,6 +1524,17 @@
             },
             "title": "Verify Commands",
             "type": "array"
+          },
+          "verify_setup": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verify Setup"
           }
         },
         "title": "DeployBotsRequest",
@@ -1257,6 +1566,14 @@
           "full_name": {
             "title": "Full Name",
             "type": "string"
+          },
+          "gated_agents": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Gated Agents",
+            "type": "array"
           },
           "message": {
             "title": "Message",
@@ -1305,6 +1622,21 @@
           "message"
         ],
         "title": "DeployBotsResponseDTO",
+        "type": "object"
+      },
+      "DetectStackInput": {
+        "additionalProperties": false,
+        "properties": {
+          "repo_id": {
+            "format": "uuid",
+            "title": "Repo Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_id"
+        ],
+        "title": "DetectStackInput",
         "type": "object"
       },
       "DevPlanSwitchInput": {
@@ -1361,6 +1693,14 @@
       "EntitlementsResponseDTO": {
         "additionalProperties": false,
         "properties": {
+          "agents": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/AgentEntitlementDTO"
+            },
+            "default": {},
+            "title": "Agents",
+            "type": "object"
+          },
           "dev_plan_switch_enabled": {
             "title": "Dev Plan Switch Enabled",
             "type": "boolean"
@@ -1691,6 +2031,17 @@
             "title": "Account Login",
             "type": "string"
           },
+          "configure_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Configure Url"
+          },
           "github_id": {
             "title": "Github Id",
             "type": "integer"
@@ -1740,6 +2091,17 @@
             "title": "Account Login",
             "type": "string"
           },
+          "configure_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Configure Url"
+          },
           "github_id": {
             "title": "Github Id",
             "type": "integer"
@@ -1768,6 +2130,47 @@
           "account_login"
         ],
         "title": "InstallationSummaryDTO",
+        "type": "object"
+      },
+      "InvitePreviewDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "valid": {
+            "default": true,
+            "title": "Valid",
+            "type": "boolean"
+          },
+          "workspace_name": {
+            "title": "Workspace Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_name",
+          "role",
+          "expires_at"
+        ],
+        "title": "InvitePreviewDTO",
         "type": "object"
       },
       "KillSwitchInput": {
@@ -1863,6 +2266,21 @@
             ],
             "title": "Anthropic Api Key"
           },
+          "clear_anthropic_api_key": {
+            "default": false,
+            "title": "Clear Anthropic Api Key",
+            "type": "boolean"
+          },
+          "clear_openai_api_key": {
+            "default": false,
+            "title": "Clear Openai Api Key",
+            "type": "boolean"
+          },
+          "clear_openrouter_api_key": {
+            "default": false,
+            "title": "Clear Openrouter Api Key",
+            "type": "boolean"
+          },
           "default_model": {
             "default": "openai/gpt-4o-mini",
             "maxLength": 120,
@@ -1903,6 +2321,19 @@
               }
             ],
             "title": "Openrouter Api Key"
+          },
+          "run_token_budget": {
+            "anyOf": [
+              {
+                "maximum": 1000000.0,
+                "minimum": 16000.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Token Budget"
           }
         },
         "title": "LlmSettingsInput",
@@ -1939,6 +2370,17 @@
       "LlmTestResponse": {
         "additionalProperties": false,
         "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
           "latency_ms": {
             "title": "Latency Ms",
             "type": "integer"
@@ -1958,6 +2400,18 @@
           "provider": {
             "title": "Provider",
             "type": "string"
+          },
+          "verified_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified At"
           }
         },
         "required": [
@@ -2545,6 +2999,216 @@
         "title": "Plan",
         "type": "string"
       },
+      "PlanBoardDetailDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "approved_tasks": {
+            "default": 0,
+            "title": "Approved Tasks",
+            "type": "integer"
+          },
+          "auto_run_next": {
+            "default": false,
+            "title": "Auto Run Next",
+            "type": "boolean"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "done_tasks": {
+            "default": 0,
+            "title": "Done Tasks",
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "in_progress_tasks": {
+            "default": 0,
+            "title": "In Progress Tasks",
+            "type": "integer"
+          },
+          "issue_number": {
+            "title": "Issue Number",
+            "type": "integer"
+          },
+          "issue_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue Title"
+          },
+          "issue_url": {
+            "title": "Issue Url",
+            "type": "string"
+          },
+          "plan_run_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Run Id"
+          },
+          "repo_full_name": {
+            "title": "Repo Full Name",
+            "type": "string"
+          },
+          "repo_id": {
+            "format": "uuid",
+            "title": "Repo Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "tasks": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/PlanTaskDetailDTO"
+            },
+            "title": "Tasks",
+            "type": "array"
+          },
+          "total_tasks": {
+            "default": 0,
+            "title": "Total Tasks",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "repo_id",
+          "repo_full_name",
+          "issue_number",
+          "issue_url",
+          "status"
+        ],
+        "title": "PlanBoardDetailDTO",
+        "type": "object"
+      },
+      "PlanBoardSummaryDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "approved_tasks": {
+            "default": 0,
+            "title": "Approved Tasks",
+            "type": "integer"
+          },
+          "auto_run_next": {
+            "default": false,
+            "title": "Auto Run Next",
+            "type": "boolean"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "done_tasks": {
+            "default": 0,
+            "title": "Done Tasks",
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "in_progress_tasks": {
+            "default": 0,
+            "title": "In Progress Tasks",
+            "type": "integer"
+          },
+          "issue_number": {
+            "title": "Issue Number",
+            "type": "integer"
+          },
+          "issue_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issue Title"
+          },
+          "issue_url": {
+            "title": "Issue Url",
+            "type": "string"
+          },
+          "plan_run_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Run Id"
+          },
+          "repo_full_name": {
+            "title": "Repo Full Name",
+            "type": "string"
+          },
+          "repo_id": {
+            "format": "uuid",
+            "title": "Repo Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "total_tasks": {
+            "default": 0,
+            "title": "Total Tasks",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "repo_id",
+          "repo_full_name",
+          "issue_number",
+          "issue_url",
+          "status"
+        ],
+        "title": "PlanBoardSummaryDTO",
+        "type": "object"
+      },
       "PlanCreate": {
         "additionalProperties": false,
         "properties": {
@@ -2729,6 +3393,153 @@
         "title": "PlanPatch",
         "type": "object"
       },
+      "PlanTaskDetailDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "blocked_by": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocked By",
+            "type": "array"
+          },
+          "board_id": {
+            "format": "uuid",
+            "title": "Board Id",
+            "type": "string"
+          },
+          "can_mark_done": {
+            "default": false,
+            "title": "Can Mark Done",
+            "type": "boolean"
+          },
+          "depends_on": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Depends On",
+            "type": "array"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "file_scope": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "File Scope",
+            "type": "array"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "issue_number": {
+            "title": "Issue Number",
+            "type": "integer"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "latest_run_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Run Id"
+          },
+          "latest_run_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Run Status"
+          },
+          "position": {
+            "default": 0,
+            "title": "Position",
+            "type": "integer"
+          },
+          "pr_merged": {
+            "default": false,
+            "title": "Pr Merged",
+            "type": "boolean"
+          },
+          "pr_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Number"
+          },
+          "pr_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Url"
+          },
+          "ready_to_build": {
+            "default": false,
+            "title": "Ready To Build",
+            "type": "boolean"
+          },
+          "repo_id": {
+            "format": "uuid",
+            "title": "Repo Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "board_id",
+          "repo_id",
+          "issue_number",
+          "key",
+          "title",
+          "status"
+        ],
+        "title": "PlanTaskDetailDTO",
+        "type": "object"
+      },
       "PolicySnapshotDTO": {
         "additionalProperties": false,
         "properties": {
@@ -2810,6 +3621,86 @@
           "key"
         ],
         "title": "ProviderInput",
+        "type": "object"
+      },
+      "ProviderStatusDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "configured": {
+            "default": false,
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "key_hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Hint"
+          },
+          "last4": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last4"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "provider": {
+            "enum": [
+              "openai",
+              "anthropic",
+              "openrouter"
+            ],
+            "title": "Provider",
+            "type": "string"
+          },
+          "status": {
+            "default": "not_set",
+            "enum": [
+              "not_set",
+              "saved",
+              "verified",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "verified_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified At"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "title": "ProviderStatusDTO",
         "type": "object"
       },
       "PushTokenDeleteInput": {
@@ -2930,7 +3821,6 @@
         "type": "object"
       },
       "RepoInput": {
-        "additionalProperties": false,
         "properties": {
           "default_branch": {
             "default": "main",
@@ -3064,9 +3954,56 @@
       "RepositoryDTO": {
         "additionalProperties": false,
         "properties": {
+          "activation_checked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Activation Checked At"
+          },
+          "activation_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Activation Error"
+          },
+          "activation_pr_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Activation Pr Url"
+          },
+          "activation_status": {
+            "default": "not_activated",
+            "title": "Activation Status",
+            "type": "string"
+          },
           "default_branch": {
             "title": "Default Branch",
             "type": "string"
+          },
+          "deployed_agents": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "default": {},
+            "title": "Deployed Agents",
+            "type": "object"
           },
           "enabled": {
             "title": "Enabled",
@@ -3075,6 +4012,14 @@
           "full_name": {
             "title": "Full Name",
             "type": "string"
+          },
+          "gated_agents_enabled": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Gated Agents Enabled",
+            "type": "array"
           },
           "github_id": {
             "title": "Github Id",
@@ -3110,6 +4055,18 @@
             ],
             "title": "Paused Reason"
           },
+          "policy_summary": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Summary"
+          },
           "tenant_id": {
             "format": "uuid",
             "title": "Tenant Id",
@@ -3142,6 +4099,25 @@
           "enabled"
         ],
         "title": "RepositoryDeactivation",
+        "type": "object"
+      },
+      "ResendVerificationResponseDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "message"
+        ],
+        "title": "ResendVerificationResponseDTO",
         "type": "object"
       },
       "ResetPasswordInput": {
@@ -4099,6 +5075,97 @@
         "title": "SsoConfigDTO",
         "type": "object"
       },
+      "StackDetectionDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "base_image": {
+            "title": "Base Image",
+            "type": "string"
+          },
+          "detected_files": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Detected Files",
+            "type": "array"
+          },
+          "full_name": {
+            "title": "Full Name",
+            "type": "string"
+          },
+          "has_dependencies": {
+            "default": false,
+            "title": "Has Dependencies",
+            "type": "boolean"
+          },
+          "has_lockfile": {
+            "default": false,
+            "title": "Has Lockfile",
+            "type": "boolean"
+          },
+          "network_allowlist": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Network Allowlist",
+            "type": "array"
+          },
+          "reasons": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Reasons",
+            "type": "array"
+          },
+          "repo_id": {
+            "format": "uuid",
+            "title": "Repo Id",
+            "type": "string"
+          },
+          "setup_commands": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Setup Commands",
+            "type": "array"
+          },
+          "stack": {
+            "title": "Stack",
+            "type": "string"
+          },
+          "verify_commands": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Verify Commands",
+            "type": "array"
+          },
+          "verify_setup": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verify Setup"
+          }
+        },
+        "required": [
+          "repo_id",
+          "full_name",
+          "stack",
+          "base_image"
+        ],
+        "title": "StackDetectionDTO",
+        "type": "object"
+      },
       "TeamMemberDTO": {
         "additionalProperties": false,
         "properties": {
@@ -4702,6 +5769,90 @@
         "title": "UpdateAlertChannelInput",
         "type": "object"
       },
+      "UpdateBoardTaskInput": {
+        "additionalProperties": false,
+        "properties": {
+          "depends_on": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Depends On"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "file_scope": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Scope"
+          },
+          "force": {
+            "default": false,
+            "title": "Force",
+            "type": "boolean"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "proposed",
+                  "pending",
+                  "approved",
+                  "in_progress",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 240,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "title": "UpdateBoardTaskInput",
+        "type": "object"
+      },
       "UpdateMemberRoleInput": {
         "additionalProperties": false,
         "properties": {
@@ -4976,6 +6127,23 @@
             "title": "Email",
             "type": "string"
           },
+          "email_verified": {
+            "default": false,
+            "title": "Email Verified",
+            "type": "boolean"
+          },
+          "email_verified_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email Verified At"
+          },
           "github_login": {
             "anyOf": [
               {
@@ -5077,12 +6245,58 @@
         "title": "Verification",
         "type": "object"
       },
+      "VerifyEmailInput": {
+        "additionalProperties": false,
+        "properties": {
+          "token": {
+            "maxLength": 256,
+            "minLength": 10,
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "title": "VerifyEmailInput",
+        "type": "object"
+      },
+      "VerifyEmailResponseDTO": {
+        "additionalProperties": false,
+        "properties": {
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "status": {
+            "default": "verified",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "title": "VerifyEmailResponseDTO",
+        "type": "object"
+      },
       "WebhookDeliveryDTO": {
         "additionalProperties": false,
         "properties": {
           "delivery_id": {
             "title": "Delivery Id",
             "type": "string"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
           },
           "event": {
             "title": "Event",
@@ -5298,6 +6512,33 @@
             "title": "Default Model",
             "type": "string"
           },
+          "default_model_is_small": {
+            "default": false,
+            "title": "Default Model Is Small",
+            "type": "boolean"
+          },
+          "default_model_provider": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Model Provider"
+          },
+          "default_model_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Model Warning"
+          },
           "default_require_approval": {
             "default": false,
             "title": "Default Require Approval",
@@ -5434,6 +6675,25 @@
               }
             ],
             "title": "Openrouter Key Hint"
+          },
+          "providers": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ProviderStatusDTO"
+            },
+            "title": "Providers",
+            "type": "array"
+          },
+          "run_token_budget": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Token Budget"
           },
           "sandbox_driver": {
             "default": "docker",
@@ -6571,6 +7831,23 @@
     "/api/v1/approvals": {
       "get": {
         "operationId": "list_approvals_api_v1_approvals_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "pending",
+                "decided",
+                "all"
+              ],
+              "title": "Status",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -6585,6 +7862,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "security": [
@@ -6891,6 +8178,32 @@
         ]
       }
     },
+    "/api/v1/auth/resend-verification": {
+      "post": {
+        "operationId": "resend_verification_api_v1_auth_resend_verification_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResendVerificationResponseDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Resend Verification",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/api/v1/auth/reset-password": {
       "post": {
         "operationId": "reset_password_api_v1_auth_reset_password_post",
@@ -6997,6 +8310,47 @@
           }
         },
         "summary": "Signup",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/verify-email": {
+      "post": {
+        "operationId": "verify_email_api_v1_auth_verify_email_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyEmailInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyEmailResponseDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Verify Email",
         "tags": [
           "auth"
         ]
@@ -8207,6 +9561,421 @@
         ]
       }
     },
+    "/api/v1/plan-boards": {
+      "get": {
+        "operationId": "list_plan_boards_api_v1_plan_boards_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PlanBoardSummaryDTO"
+                  },
+                  "title": "Response List Plan Boards Api V1 Plan Boards Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Plan Boards",
+        "tags": [
+          "plan-boards"
+        ]
+      }
+    },
+    "/api/v1/plan-boards/{board_id}": {
+      "get": {
+        "operationId": "get_plan_board_api_v1_plan_boards__board_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlanBoardDetailDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Plan Board",
+        "tags": [
+          "plan-boards"
+        ]
+      },
+      "patch": {
+        "operationId": "update_plan_board_api_v1_plan_boards__board_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BoardUpdateInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlanBoardSummaryDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Update Plan Board",
+        "tags": [
+          "plan-boards"
+        ]
+      }
+    },
+    "/api/v1/plan-boards/{board_id}/approve-all": {
+      "post": {
+        "operationId": "approve_all_board_tasks_api_v1_plan_boards__board_id__approve_all_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlanBoardDetailDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Approve All Board Tasks",
+        "tags": [
+          "plan-boards"
+        ]
+      }
+    },
+    "/api/v1/plan-boards/{board_id}/tasks": {
+      "post": {
+        "operationId": "create_board_task_api_v1_plan_boards__board_id__tasks_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateBoardTaskInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlanTaskDetailDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create Board Task",
+        "tags": [
+          "plan-boards"
+        ]
+      }
+    },
+    "/api/v1/plan-boards/{board_id}/tasks/{task_id}": {
+      "delete": {
+        "operationId": "delete_board_task_api_v1_plan_boards__board_id__tasks__task_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Delete Board Task",
+        "tags": [
+          "plan-boards"
+        ]
+      },
+      "patch": {
+        "operationId": "update_board_task_api_v1_plan_boards__board_id__tasks__task_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateBoardTaskInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlanTaskDetailDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Update Board Task",
+        "tags": [
+          "plan-boards"
+        ]
+      }
+    },
+    "/api/v1/plan-boards/{board_id}/tasks/{task_id}/run-build": {
+      "post": {
+        "operationId": "run_build_for_task_api_v1_plan_boards__board_id__tasks__task_id__run_build_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "board_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Board Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentRunDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Run Build For Task",
+        "tags": [
+          "plan-boards"
+        ]
+      }
+    },
     "/api/v1/plans": {
       "get": {
         "operationId": "plans_api_v1_plans_get",
@@ -8504,6 +10273,77 @@
         "summary": "Register"
       }
     },
+    "/api/v1/repos/sync": {
+      "post": {
+        "operationId": "sync_repositories_alias_api_v1_repos_sync_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitHubSyncResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Sync Repositories Alias",
+        "tags": [
+          "setup"
+        ]
+      }
+    },
+    "/api/v1/repos/{repo_id}": {
+      "get": {
+        "operationId": "get_repo_detail_api_v1_repos__repo_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Repo Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Repo Detail"
+      }
+    },
     "/api/v1/repos/{repo_id}/activation": {
       "patch": {
         "operationId": "deactivate_repository_api_v1_repos__repo_id__activation_patch",
@@ -8559,6 +10399,54 @@
         "summary": "Deactivate Repository"
       }
     },
+    "/api/v1/repos/{repo_id}/check-health": {
+      "post": {
+        "operationId": "check_repository_health_api_v1_repos__repo_id__check_health_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Repo Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Check Repository Health",
+        "tags": [
+          "setup"
+        ]
+      }
+    },
     "/api/v1/repos/{repo_id}/deploy-bots": {
       "post": {
         "operationId": "deploy_bots_api_v1_repos__repo_id__deploy_bots_post",
@@ -8612,6 +10500,54 @@
           }
         ],
         "summary": "Deploy Bots",
+        "tags": [
+          "setup"
+        ]
+      }
+    },
+    "/api/v1/repos/{repo_id}/detect-stack": {
+      "post": {
+        "operationId": "detect_repo_stack_endpoint_api_v1_repos__repo_id__detect_stack_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Repo Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StackDetectionDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Detect Repo Stack Endpoint",
         "tags": [
           "setup"
         ]
@@ -8881,6 +10817,54 @@
         "summary": "Restore Policy Snapshot",
         "tags": [
           "control-plane"
+        ]
+      }
+    },
+    "/api/v1/repos/{repo_id}/recreate-activation-pr": {
+      "post": {
+        "operationId": "recreate_activation_pr_api_v1_repos__repo_id__recreate_activation_pr_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Repo Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeployBotsResponseDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Recreate Activation Pr",
+        "tags": [
+          "setup"
         ]
       }
     },
@@ -9914,6 +11898,58 @@
         ]
       }
     },
+    "/api/v1/settings/llm/{provider}": {
+      "delete": {
+        "operationId": "delete_llm_provider_key_api_v1_settings_llm__provider__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "enum": [
+                "openai",
+                "anthropic",
+                "openrouter"
+              ],
+              "title": "Provider",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSettingsDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Delete Llm Provider Key",
+        "tags": [
+          "setup"
+        ]
+      }
+    },
     "/api/v1/settings/runtime": {
       "put": {
         "operationId": "update_runtime_settings_api_v1_settings_runtime_put",
@@ -10053,6 +12089,52 @@
         "summary": "Test Sandbox Runner Config",
         "tags": [
           "sandbox-runner"
+        ]
+      }
+    },
+    "/api/v1/setup/detect-stack": {
+      "post": {
+        "operationId": "detect_setup_stack_endpoint_api_v1_setup_detect_stack_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DetectStackInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StackDetectionDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Detect Setup Stack Endpoint",
+        "tags": [
+          "setup"
         ]
       }
     },
@@ -10650,6 +12732,48 @@
           }
         ],
         "summary": "Revoke Team Invite",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/team/invites/{token}": {
+      "get": {
+        "operationId": "preview_team_invite_api_v1_team_invites__token__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "title": "Token",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitePreviewDTO"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Team Invite",
         "tags": [
           "team"
         ]

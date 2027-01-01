@@ -18,11 +18,11 @@ from repohive_contracts import (
     ContactResponseDTO,
     DeployBotsResponseDTO,
     GeneratedFileDTO,
+    ProviderStatusDTO,
     RepoEnvironment,
     RepoPolicy,
-    SetupStatusDTO,
-    ProviderStatusDTO,
     RepositoryDTO,
+    SetupStatusDTO,
     StackDetectionDTO,
     WorkspaceSettingsDTO,
 )
@@ -33,14 +33,6 @@ from repohive_db.github_app import github_app_credentials
 from sqlalchemy import select
 
 from .auth import compute_setup_status, exchange_github_code
-from .repo_health import (
-    STACK_PRESETS,
-    check_repo_activation_health,
-    detect_repo_stack,
-    gated_agents_for_entitlements,
-    repo_to_dto,
-    resolve_tenant_entitlements,
-)
 from .github_installations import (
     GITHUB_API,
     app_headers,
@@ -54,6 +46,14 @@ from .repo_activation import (
     locked_workspace,
     require_repo_manager,
     require_repo_manager_user,
+)
+from .repo_health import (
+    STACK_PRESETS,
+    check_repo_activation_health,
+    detect_repo_stack,
+    gated_agents_for_entitlements,
+    repo_to_dto,
+    resolve_tenant_entitlements,
 )
 from .runtime import (
     Session,
@@ -984,7 +984,7 @@ async def detect_setup_stack_endpoint(request: Request, data: DetectStackInput, 
 
 @router.post("/repos/sync", response_model=GitHubSyncResult)
 async def sync_repositories_alias(request: Request, s: Session):
-    return await sync_github_installations(request, s)
+    return await github_sync(request, s)
 
 
 @router.post(

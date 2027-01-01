@@ -13,11 +13,11 @@ from repohive_contracts import (
     PlanTaskDetailDTO,
     RunStatus,
 )
-from repohive_contracts.reports import validate_task_dependencies
 from repohive_contracts.core import Contract
+from repohive_contracts.reports import validate_task_dependencies
 from repohive_db import AgentRun, GithubInstallation, PlanBoard, PlanItem, Repository
 from repohive_github import GitHubBaseReader
-from sqlalchemy import desc, select
+from sqlalchemy import desc
 
 from .repo_health import gated_agents_for_entitlements, resolve_tenant_entitlements
 from .runs import dispatch, queue_run

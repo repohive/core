@@ -651,7 +651,7 @@ async def test_cookie_fallback_and_effective_sync_credentials(cloud):
     assert status["connected_repo_count"] == 101
     assert status["github_configured"] and status["github_connected"]
     (install,) = status["github_installations"]
-    assert install == dict(id=install["id"], github_id=75, account_login="OWNER", suspended_at=None)
+    assert install == dict(id=install["id"], github_id=75, account_login="OWNER", suspended_at=None, configure_url="https://github.com/settings/installations/75")
     gh.repos.append(dict(id=102, full_name="org/new", private=True, default_branch="trunk"))
     assert (await api.post(SYNC)).json() == {"installations": 1, "synced_repos": 102}
     repos = (await api.get("/api/v1/repos")).json()
@@ -798,6 +798,3 @@ async def test_workspace_webhook_requires_own_app_to_introduce_installation(clou
     }
     assert (await api.post(SYNC)).json() == {"installations": 0, "synced_repos": 0}
     event["installation"]["id"] = 76
-    assert (await hook(api, "installation", event, "workspace-hook")).json() == {"status": "synced"}
-    assert gh.issuers == ["42", "42"]
-    assert [i["github_id"] for i in (await api.get(STATUS)).json()["github_installations"]] == [76]

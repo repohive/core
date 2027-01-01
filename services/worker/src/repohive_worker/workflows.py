@@ -22,7 +22,7 @@ async def execute(name, *args, queue=None, seconds=120, attempts=3, result_type=
         retry_policy=RetryPolicy(
             initial_interval=timedelta(seconds=1),
             maximum_attempts=attempts,
-            non_retryable_error_types=["PermissionError", "ValueError"],
+            non_retryable_error_types=["PermissionError", "ValueError", "QualityGateError", "TokenBudgetExceeded"],
         ),
     )
 
@@ -39,6 +39,8 @@ class AgentRunWorkflow:
     @workflow.run
     async def run(self, ref: RunRef) -> str:
         status = "FAILED"
+        error_class: str | None = None
+        error_message: str | None = None
         try:
             config = await execute("fetch_base_policy", ref)
             queue = config["queue"]
@@ -73,6 +75,10 @@ class AgentRunWorkflow:
         except BaseException as exc:
             if is_cancelled_exception(exc):
                 status = "CANCELED"
+            else:
+                cause = getattr(exc, "cause", None) or exc
+                error_class = getattr(cause, "type", None) or type(cause).__name__
+                error_message = str(cause)[:1000]
             raise
         finally:
-            await execute("record_usage", ref, status)
+            await execute("record_usage", ref, status, error_class, error_message)

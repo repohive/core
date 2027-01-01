@@ -484,25 +484,32 @@ async def get_entitlements(request: Request, s: Session):
     limits = PLAN_LIMITS[tenant.plan]
     usage_summary = await UsageMeter(s).monthly_summary(datetime.now(UTC))
     repos_count = await enabled_repository_count(s)
-    plan_build_feat = resolved.get("plan_and_build")
+    agent_feature_map = {
+        "triage": FeatureKey.AGENT_TRIAGE.value,
+        "fix": FeatureKey.AGENT_FIX.value,
+        "review": FeatureKey.AGENT_REVIEW.value,
+        "rebase": FeatureKey.AGENT_REBASE_MERGE.value,
+        "bump_deps": FeatureKey.AGENT_BUMP_DEPS.value,
+        "plan": FeatureKey.AGENT_PLAN_BUILD.value,
+        "build": FeatureKey.AGENT_PLAN_BUILD.value,
+    }
     agents_ent: dict[str, AgentEntitlementDTO] = {}
-    for ag in ("triage", "fix", "review", "rebase", "bump_deps", "plan", "build"):
-        if ag in ("plan", "build") and plan_build_feat is not None:
+    for ag, fkey in agent_feature_map.items():
+        feat = resolved.get(fkey)
+        if feat is not None:
             agents_ent[ag] = AgentEntitlementDTO(
                 agent=ag,  # type: ignore[arg-type]
-                allowed=plan_build_feat.allowed,
-                required_plan=plan_build_feat.required_plan,
-                feature_key="plan_and_build",
-                reason=None
-                if plan_build_feat.allowed
-                else (plan_build_feat.reason or "Plan & Build requires the Team plan or higher."),
+                allowed=feat.allowed,
+                required_plan=feat.required_plan,
+                feature_key=fkey,
+                reason=None if feat.allowed else (getattr(feat, "reason", None) or f"Requires the {feat.required_plan} plan or higher."),
             )
         else:
             agents_ent[ag] = AgentEntitlementDTO(
                 agent=ag,  # type: ignore[arg-type]
                 allowed=True,
                 required_plan=None,
-                feature_key=None,
+                feature_key=fkey,
                 reason=None,
             )
     return EntitlementsResponseDTO(

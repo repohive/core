@@ -18,12 +18,9 @@ from repohive_db import (
     GithubInstallation,
     Repository,
     Tenant,
-    TenantBetaEnrollment,
-    TenantEntitlementOverride,
 )
 from repohive_db.alerts import send_incident_alert
 from repohive_github import GitHubBaseReader
-from sqlalchemy import select
 
 from .runtime import scoped
 
@@ -330,10 +327,21 @@ async def resolve_tenant_entitlements(s, settings) -> dict[str, Any]:
 def gated_agents_for_entitlements(entitlements: dict[str, Any] | None) -> set[str]:
     if not entitlements:
         return set()
-    pb = entitlements.get("plan_and_build")
-    if pb is not None and not pb.allowed:
-        return {"plan", "build"}
-    return set()
+    agent_feature_map = {
+        "triage": FeatureKey.AGENT_TRIAGE.value,
+        "fix": FeatureKey.AGENT_FIX.value,
+        "review": FeatureKey.AGENT_REVIEW.value,
+        "rebase": FeatureKey.AGENT_REBASE_MERGE.value,
+        "bump_deps": FeatureKey.AGENT_BUMP_DEPS.value,
+        "plan": FeatureKey.AGENT_PLAN_BUILD.value,
+        "build": FeatureKey.AGENT_PLAN_BUILD.value,
+    }
+    gated: set[str] = set()
+    for ag, fkey in agent_feature_map.items():
+        feat = entitlements.get(fkey)
+        if feat is not None and not feat.allowed:
+            gated.add(ag)
+    return gated
 
 
 def repo_to_dto(repo: Repository, entitlements: dict[str, Any] | None = None) -> RepositoryDTO:

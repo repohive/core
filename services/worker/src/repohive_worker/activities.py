@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -22,12 +23,14 @@ from repohive_db import (
     PlanItem,
     Repository,
     RunStep,
+    WorkspaceSettings,
     WriteActionReceipt,
     tenant_has_byok,
 )
 from repohive_db.alerts import send_incident_alert
 from repohive_github import GitHubBaseReader, GitHubWriteGate, RepoAccess
 from repohive_llm import LLMRouter, Usage
+from repohive_llm.router import DEFAULT_RUN_TOKEN_BUDGET, default_run_token_budget
 from repohive_policy import BaseConfiguration, load_configuration
 from repohive_policy.gates import enabled
 from repohive_sandbox import SandboxRunner
@@ -84,12 +87,16 @@ class AgentActivities:
         self_hosted: bool = False,
         runner_for_tenant: Callable[[UUID], Awaitable[SandboxRunner]] | None = None,
         secret_key: str = "",
+        dashboard_url: str = "https://platform.repohive.stashdev.com",
+        default_token_budget: int = DEFAULT_RUN_TOKEN_BUDGET,
     ):
         self.db, self.repo_access = database, repo_access
         self.runner_factory, self.router = runner_factory, router
         self.sandbox_queue, self.self_hosted = sandbox_queue, self_hosted
         self.runner_for_tenant = runner_for_tenant
         self.secret_key = secret_key
+        self.dashboard_url = dashboard_url.rstrip("/")
+        self.default_token_budget = default_token_budget
         self.leases: dict[RunRef, SandboxLease] = {}
 
     async def _access(self, s, run):
@@ -221,6 +228,12 @@ class AgentActivities:
             task = await self._task(s, run)
             context = (await get_step(s, ref, JournalSeq.DISPATCH)).input
             byok = (await get_step(s, ref, JournalSeq.BASE_POLICY)).output["byok"]
+            ws = await s.get(WorkspaceSettings, ref.tenant_id)
+            ws_budget = getattr(ws, "run_token_budget", None) if ws else None
+            ws_model = ws.default_model if ws else None
+        token_budget = ws_budget or max(
+            self.default_token_budget, default_run_token_budget(ws_model)
+        )
         seq = JournalSeq.CHECKOUT
 
         async def journal(kind, inputs, output, tokens):
@@ -230,10 +243,15 @@ class AgentActivities:
                 await save_step(s, ref, seq, kind, output, inputs, tokens)
 
         usage = Usage()
-        output = {}
+        output: dict = {}
+        err_cls: str | None = None
+        err_msg: str | None = None
+        used_model: str | None = ws_model
         try:
             async with asyncio.timeout(min(1800, lease.config.environment.timeout_seconds)):
-                proposal = await AgentLoopOrchestrator(self.router, lease.runner).run_prepared(
+                proposal = await AgentLoopOrchestrator(
+                    self.router, lease.runner, token_budget=token_budget
+                ).run_prepared(
                     agent=run.agent,
                     tenant_id=ref.tenant_id,
                     config=lease.config,
@@ -244,14 +262,28 @@ class AgentActivities:
                     journal=journal,
                     usage=usage,
                 )
+            used_model = proposal.model or ws_model
             output = dict(
                 report=proposal.report.model_dump(mode="json"),
                 snapshot=proposal.snapshot,
                 changes=proposal.changes,
                 file_modes=proposal.file_modes,
+                model=used_model,
             )
+        except BaseException as exc:
+            err_cls = type(exc).__name__
+            err_msg = str(exc)[:1000]
+            output["error"] = err_msg
+            output["error_class"] = err_cls
+            raise
         finally:
             async with self.db.tenant_session(ref.tenant_id) as s:
+                r_row = await run_row(s, ref, allow_canceled=True)
+                if used_model:
+                    r_row.model = used_model
+                if err_cls:
+                    r_row.error_class = err_cls
+                    r_row.error_message = err_msg
                 await save_step(
                     s,
                     ref,
@@ -408,10 +440,24 @@ class AgentActivities:
                 opened = await gate.open_pr(
                     context["base_branch"], action.values["title"], gate.report.summary
                 )
+                pr_num = (opened or {}).get("number")
+                pr_html = (opened or {}).get("html_url")
+                if pr_html or pr_num:
+                    async with self.db.tenant_session(ref.tenant_id) as s:
+                        r_row = await run_row(s, ref, allow_canceled=True)
+                        if pr_html:
+                            r_row.pr_url = pr_html
+                        if r_row.task_id is not None:
+                            item = await s.get(PlanItem, r_row.task_id)
+                            if item is not None:
+                                if pr_num:
+                                    item.pr_number = pr_num
+                                if pr_html:
+                                    item.pr_url = pr_html
                 receipts.append(
                     dict(
                         action_type="pr_opened",
-                        pr_number=(opened or {}).get("number"),
+                        pr_number=pr_num,
                         branch_name=gate.branch,
                         head_sha=pushed_commit or gate._commit,
                     )
@@ -447,7 +493,26 @@ class AgentActivities:
                             )
                         )
             elif kind == "save_plan":
-                await self._save_plan(ref, run, number, action.values["tasks"])
+                board_id, saved_tasks = await self._save_plan(
+                    ref, run, number, action.values["tasks"], issue_title=context.get("issue_title")
+                )
+                if number:
+                    lines = [
+                        f"### RepoHive Plan ({len(saved_tasks)} tasks)",
+                        "",
+                        *[
+                            f"- [ ] **{t['key']}**: {t['title']}"
+                            + (f" *(depends on: {', '.join(t['depends_on'])})*" if t.get("depends_on") else "")
+                            for t in saved_tasks
+                        ],
+                        "",
+                        f"Review and approve tasks on the [Plan & Build Board]({self.dashboard_url}/dashboard/plans?board={board_id}), "
+                        "then click **Run Build** or comment `/build` here.",
+                    ]
+                    try:
+                        await gate.comment(number, "\n".join(lines))
+                    except Exception:
+                        pass
             elif kind == "handoff":
                 outcome["suggested_agent"] = action.values["agent"]
             elif number is None and kind in {"comment", "add_labels"}:
@@ -496,13 +561,75 @@ class AgentActivities:
             )
         await s.flush()
 
-    async def _save_plan(self, ref, run, number, tasks):
+    async def _save_plan(self, ref, run, number, tasks, *, issue_title: str | None = None):
         async with self.db.tenant_session(ref.tenant_id) as s:
-            board = PlanBoard(tenant_id=ref.tenant_id, repo_id=run.repo_id, issue_number=number)
-            s.add(board)
+            repo = (await s.scalars(scoped(s, Repository).where(Repository.id == run.repo_id))).one()
+            repo_name = repo.full_name.split("/")[-1]
+            parts = [p for p in re.split(r"[^A-Za-z0-9]+", repo_name) if p]
+            prefix = (
+                "".join(p[0].upper() for p in parts[:4])
+                if len(parts) >= 2
+                else (parts[0][:3].upper() if parts else "TASK")
+            )
+            key_map: dict[str, str] = {}
+            normalized_tasks: list[dict] = []
+            for idx, task in enumerate(tasks, start=1):
+                orig = str(task.get("key") or f"task-{idx}")
+                if re.fullmatch(r"(?i)(task[-_ ]?\d+|t[-_ ]?\d+|\d+)", orig):
+                    new_key = f"{prefix}-{idx}"
+                else:
+                    new_key = orig
+                key_map[orig] = new_key
+            for idx, task in enumerate(tasks, start=1):
+                orig = str(task.get("key") or f"task-{idx}")
+                deps = [key_map.get(str(d), str(d)) for d in (task.get("depends_on") or [])]
+                normalized_tasks.append(
+                    {
+                        "key": key_map[orig],
+                        "title": str(task["title"]),
+                        "file_scope": list(task["file_scope"]),
+                        "depends_on": deps,
+                    }
+                )
+
+            board = await s.scalar(
+                scoped(s, PlanBoard).where(
+                    PlanBoard.repo_id == run.repo_id, PlanBoard.issue_number == number
+                )
+            )
+            if board is None:
+                board = PlanBoard(
+                    tenant_id=ref.tenant_id,
+                    repo_id=run.repo_id,
+                    issue_number=number,
+                    issue_title=issue_title,
+                    plan_run_id=run.id,
+                )
+                s.add(board)
+                await s.flush()
+            else:
+                if issue_title:
+                    board.issue_title = issue_title
+                board.plan_run_id = run.id
+                old_items = (
+                    await s.scalars(scoped(s, PlanItem).where(PlanItem.board_id == board.id))
+                ).all()
+                for oi in old_items:
+                    await s.delete(oi)
+                await s.flush()
+
+            for index, task in enumerate(normalized_tasks):
+                s.add(
+                    PlanItem(
+                        tenant_id=ref.tenant_id,
+                        board_id=board.id,
+                        position=index,
+                        status="proposed",
+                        **task,
+                    )
+                )
             await s.flush()
-            for index, task in enumerate(tasks):
-                s.add(PlanItem(tenant_id=ref.tenant_id, board_id=board.id, position=index, **task))
+            return board.id, normalized_tasks
 
     @activity.defn
     async def cleanup_sandbox(self, ref: RunRef) -> None:
@@ -520,7 +647,17 @@ class AgentActivities:
             self.leases.pop(ref, None)
 
     @activity.defn
-    async def record_usage(self, ref: RunRef, status: str) -> None:
+    async def record_usage(
+        self,
+        ref: RunRef,
+        status: str,
+        error_class: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        issue_number: int | None = None
+        fail_agent: str | None = None
+        fail_reason: str | None = None
+        access = None
         async with self.db.tenant_session(ref.tenant_id) as s:
             run = await run_row(s, ref, for_update=True, allow_canceled=True)
             if run.finished_at:
@@ -540,12 +677,63 @@ class AgentActivities:
             usage["cost_usd"] = Decimal(usage.get("cost_usd", 0))
             await UsageMeter(s).record(run.id, "final", runs=1, sandbox_seconds=seconds, **usage)
             run.status, run.finished_at = RunStatus(status), now
-            if self.secret_key and status == "FAILED":
-                await send_incident_alert(
-                    s,
-                    ref.tenant_id,
-                    "run_failed",
-                    f"Agent Run Failed ({run.agent})",
-                    f"Run {run.id} for agent '{run.agent}' finished with status FAILED.",
-                    secret_key=self.secret_key,
+
+            if status == "FAILED":
+                final_cls = error_class or run.error_class or (
+                    (loop.output or {}).get("error_class") if loop else None
                 )
+                final_msg = error_message or run.error_message or (
+                    (loop.output or {}).get("error") if loop else None
+                ) or "Agent run failed without an error message."
+                run.error_class = final_cls
+                run.error_message = final_msg
+                if run.report is None:
+                    run.report = {
+                        "summary": f"Run failed ({final_cls or 'Error'}): {final_msg}",
+                        "error_class": final_cls,
+                        "error_message": final_msg,
+                    }
+                elif isinstance(run.report, dict):
+                    run.report = {
+                        **run.report,
+                        "error_class": final_cls,
+                        "error_message": final_msg,
+                    }
+                if run.task_id is not None:
+                    t_item = await s.get(PlanItem, run.task_id)
+                    if t_item is not None and t_item.status == "in_progress":
+                        t_item.status = "failed"
+                fail_agent = run.agent
+                fail_reason = f"{final_cls}: {final_msg}" if final_cls else final_msg
+                dispatch_step = await get_step(s, ref, JournalSeq.DISPATCH)
+                if dispatch_step and isinstance(dispatch_step.input, dict):
+                    num = dispatch_step.input.get("number")
+                    if isinstance(num, int):
+                        issue_number = num
+                try:
+                    access = await self._access(s, run)
+                except Exception:
+                    access = None
+                if self.secret_key:
+                    await send_incident_alert(
+                        s,
+                        ref.tenant_id,
+                        "run_failed",
+                        f"Agent Run Failed ({run.agent})",
+                        f"Run {run.id} for agent '{run.agent}' failed: {fail_reason}",
+                        secret_key=self.secret_key,
+                    )
+        if status == "FAILED" and access is not None and issue_number is not None and fail_reason:
+            try:
+                await access.post(
+                    f"/issues/{issue_number}/comments",
+                    json={
+                        "body": (
+                            f"RepoHive `{fail_agent}` run failed: **{fail_reason}**\n\n"
+                            f"Inspect logs and steps at {self.dashboard_url}/dashboard/runs/{ref.run_id}."
+                        )
+                    },
+                    issues="write",
+                )
+            except Exception:
+                pass

@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -28,8 +29,8 @@ from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
-import re
 from .security import SESSION_COOKIE_NAME, hash_session_token, parse_session_tenant
+from .settings import ApiSettings
 
 SESSION_TOKEN_RE = re.compile(r"rs_[a-f0-9]{32}_[A-Za-z0-9_-]{43}")
 
@@ -49,7 +50,6 @@ def extract_session_cookies(request: Request) -> list[str]:
     if fallback and fallback not in tokens and SESSION_TOKEN_RE.fullmatch(fallback):
         tokens.append(fallback)
     return tokens
-from .settings import ApiSettings
 
 
 class WorkflowStarter(Protocol):

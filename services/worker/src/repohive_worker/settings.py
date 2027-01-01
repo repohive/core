@@ -23,5 +23,7 @@ class WorkerSettings(BaseSettings, GitHubAppSettings):
     provider_wrapping_keys: dict[str, SecretStr] = {}
     provider_key_version: str = "1"
     self_hosted: bool = False
+    dashboard_url: str = "https://platform.repohive.stashdev.com"
+    default_run_token_budget: int = 200_000
     otlp_endpoint: str | None = None
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

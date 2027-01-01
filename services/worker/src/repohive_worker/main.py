@@ -195,6 +195,8 @@ async def serve(settings: WorkerSettings):
                 self_hosted=settings.self_hosted,
                 runner_for_tenant=partial(resolve_tenant_runner, db, settings),
                 secret_key=secret_key,
+                dashboard_url=settings.dashboard_url,
+                default_token_budget=settings.default_run_token_budget,
             )
             public = Worker(
                 temporal,

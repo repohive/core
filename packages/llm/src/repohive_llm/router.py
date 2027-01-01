@@ -21,6 +21,48 @@ class TokenBudgetExceeded(RuntimeError):
     pass
 
 
+DEFAULT_RUN_TOKEN_BUDGET = 200_000
+
+
+def default_run_token_budget(model: str | None = None) -> int:
+    """Return a model-aware per-run token budget."""
+    if not model:
+        return DEFAULT_RUN_TOKEN_BUDGET
+    try:
+        info = litellm.get_model_info(model)
+        max_in = int(info.get("max_input_tokens") or info.get("max_tokens") or 0)
+        if max_in >= 128_000:
+            return max(DEFAULT_RUN_TOKEN_BUDGET, min(max_in * 2, 400_000))
+        if max_in >= 32_000:
+            return max(128_000, max_in * 2)
+    except Exception:
+        pass
+    return DEFAULT_RUN_TOKEN_BUDGET
+
+
+def compact_messages(messages: Messages, *, keep_tail: int = 6, max_tool_chars: int = 1200) -> Messages:
+    """Compact older tool outputs while keeping system, initial user prompt, and recent turns."""
+    if len(messages) <= keep_tail + 2:
+        return list(messages)
+    head = list(messages[:2])
+    middle = messages[2:-keep_tail]
+    tail = list(messages[-keep_tail:])
+    compacted: Messages = []
+    for msg in middle:
+        if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and len(msg["content"]) > max_tool_chars:
+            raw = msg["content"]
+            compacted.append(
+                {
+                    **msg,
+                    "content": raw[:max_tool_chars]
+                    + f"\n... [compacted {len(raw) - max_tool_chars} chars of earlier tool output]",
+                }
+            )
+        else:
+            compacted.append(msg)
+    return head + compacted + tail
+
+
 @dataclass
 class Usage:
     prompt_tokens: int = 0
@@ -79,8 +121,8 @@ class LLMRouter:
         *,
         byok: bool = False,
         preferred_model: str | None = None,
-        token_budget: int = 8192,
-        max_output: int = 2048,
+        token_budget: int = DEFAULT_RUN_TOKEN_BUDGET,
+        max_output: int = 4096,
         tools: list[ToolSchema] | None = None,
         usage: Usage | None = None,
     ) -> LLMCallResult[T]:
@@ -126,7 +168,16 @@ class LLMRouter:
                 )
                 output = min(max_output, remaining - prompt)
                 if output < 1:
-                    raise TokenBudgetExceeded("Insufficient tokens for the next completion")
+                    # Try compacting older tool outputs before failing the run
+                    compacted = compact_messages(history, keep_tail=4, max_tool_chars=400)
+                    if compacted != history:
+                        history = compacted
+                        prompt = litellm.token_counter(model=model, messages=history, tools=tools)
+                        output = min(max_output, remaining - prompt)
+                if output < 1:
+                    raise TokenBudgetExceeded(
+                        f"Insufficient tokens for the next completion (prompt={prompt}, remaining={remaining}, budget={token_budget})"
+                    )
                 kwargs = (
                     {"tools": tools}
                     if tools and not attempt

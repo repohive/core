@@ -16,7 +16,15 @@ from pydantic import Field
 from repohive_contracts.checkout import CloneGrant
 from repohive_contracts.core import AgentName, Contract
 from repohive_contracts.reports import AgentReportBase, BuildReport
-from repohive_llm.router import LLMRouter, Messages, ToolCall, ToolSchema, Usage
+from repohive_llm.router import (
+    DEFAULT_RUN_TOKEN_BUDGET,
+    LLMRouter,
+    Messages,
+    ToolCall,
+    ToolSchema,
+    Usage,
+    compact_messages,
+)
 from repohive_policy.content import untrusted_data
 from repohive_policy.gates import check_scope, enabled
 from repohive_policy.loader import BaseConfiguration, commit_sha
@@ -43,11 +51,49 @@ class NoArgs(Contract):
     pass
 
 
+DEFAULT_READ_LIMIT = 8000
+MAX_READ_LIMIT = 16000
+MAX_TOOL_OUTPUT = 12000
+
+
+class QualityGateError(ValueError):
+    """Raised when a code-writing agent produces an empty, no-op, or comment-only patch."""
+
+
+def _is_comment_or_blank(line: str) -> bool:
+    s = line.strip()
+    if not s:
+        return True
+    return s.startswith(("//", "#", "/*", "*", "*/", "--", "<!--", "-->", "'''", '"""'))
+
+
+def is_substantive_patch(patch: str) -> tuple[bool, str]:
+    if not patch or not patch.strip():
+        return False, "Agent produced an empty patch (no files were modified)."
+    substantive_lines = 0
+    for line in patch.splitlines():
+        if line.startswith(("+++", "---", "@@", "diff ", "index ", "new file", "deleted file")):
+            continue
+        if line.startswith(("+", "-")):
+            content = line[1:]
+            if not _is_comment_or_blank(content):
+                substantive_lines += 1
+    if substantive_lines == 0:
+        return (
+            False,
+            "Quality gate rejected a no-op or comment/whitespace-only patch (no substantive code changes).",
+        )
+    return True, ""
+
+
 class FileArgs(Contract):
     path: str
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=DEFAULT_READ_LIMIT, ge=100, le=MAX_READ_LIMIT)
 
 
-class WriteArgs(FileArgs):
+class WriteArgs(Contract):
+    path: str
     content: str
 
 
@@ -96,6 +142,7 @@ class AgentProposal:
     changes: dict[str, str | None]
     file_modes: dict[str, str]
     steps: int
+    model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -148,7 +195,7 @@ class AgentLoopOrchestrator:
         runner: SandboxRunner,
         *,
         max_steps: int = 30,
-        token_budget: int = 32000,
+        token_budget: int = DEFAULT_RUN_TOKEN_BUDGET,
         max_seconds: int = 1800,
     ) -> None:
         self.router, self.runner = router, runner
@@ -286,15 +333,32 @@ class AgentLoopOrchestrator:
             await self.runner.write_file(args.path, args.content)
             return "Written"
         if isinstance(args, FileArgs):
-            return await self.runner.read_file(args.path)
+            raw = await self.runner.read_file(args.path)
+            total = len(raw)
+            if args.offset == 0 and total <= args.limit:
+                return raw
+            chunk = raw[args.offset : args.offset + args.limit]
+            end = min(total, args.offset + len(chunk))
+            header = f"[{args.path}: showing chars {args.offset}..{end} of {total}"
+            if end < total:
+                header += f"; call read_file with offset={end} to read more"
+            header += "]\n"
+            return header + chunk
         if isinstance(args, CommandArgs):
             result = await self.runner.exec(args.command)
-            return f"exit {result.returncode}\n" + (result.stdout + result.stderr).decode(
-                errors="replace"
-            )
+            text = (result.stdout + result.stderr).decode(errors="replace")
+            if len(text) > MAX_TOOL_OUTPUT:
+                text = text[:MAX_TOOL_OUTPUT] + f"\n... [truncated {len(text) - MAX_TOOL_OUTPUT} chars]"
+            return f"exit {result.returncode}\n" + text
         if call.name == "list_files":
-            return (await self.runner.exec("git ls-files")).check().stdout.decode()
-        return await self.runner.diff()
+            text = (await self.runner.exec("git ls-files")).check().stdout.decode()
+            if len(text) > MAX_TOOL_OUTPUT:
+                text = text[:MAX_TOOL_OUTPUT] + f"\n... [truncated {len(text) - MAX_TOOL_OUTPUT} chars]"
+            return text
+        diff_text = await self.runner.diff()
+        if len(diff_text) > MAX_TOOL_OUTPUT:
+            diff_text = diff_text[:MAX_TOOL_OUTPUT] + f"\n... [truncated {len(diff_text) - MAX_TOOL_OUTPUT} chars]"
+        return diff_text
 
     async def _loop(
         self,
@@ -333,8 +397,12 @@ class AgentLoopOrchestrator:
             for name in spec.tools
         ]
         loop_limit = self.max_steps - len(config.policy.verify.commands)
+        last_model: str | None = model
         while steps < loop_limit:
             steps += 1
+            total_chars = sum(len(str(m.get("content") or "")) for m in messages)
+            if total_chars > 60_000:
+                messages = compact_messages(messages)
             turn = await self.router.complete(
                 tenant_id,
                 messages,
@@ -345,6 +413,7 @@ class AgentLoopOrchestrator:
                 token_budget=self.token_budget - usage.tokens,
                 usage=usage,
             )
+            last_model = turn.model
             if journal:
                 await journal(
                     "llm_call",
@@ -414,7 +483,11 @@ class AgentLoopOrchestrator:
                         raise PermissionError("Expected a regular file")
                     modes[path] = mode
                 changes[path] = await self.runner.read_file(path) if entry else None
+        if agent == "build" or (agent == "fix" and (patch.strip() or changes)):
+            ok, reason = is_substantive_patch(patch)
+            if not ok:
+                raise QualityGateError(reason)
         if hasattr(report, "files_changed"):
             updates.update(files_changed=list(changes), patch=patch)
         report = spec.report.model_validate({**report.model_dump(), **updates})
-        return AgentProposal(report, snapshot, patch, changes, modes, steps)
+        return AgentProposal(report, snapshot, patch, changes, modes, steps, last_model)

@@ -44,7 +44,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from stripe import SignatureVerificationError
 
 from .mobile_push import send_tenant_push
-from .repo_health import repo_to_dto, resolve_tenant_entitlements
 from .repo_activation import (
     check_activation,
     locked_installation,
@@ -52,6 +51,7 @@ from .repo_activation import (
     locked_workspace,
     require_repo_manager,
 )
+from .repo_health import repo_to_dto, resolve_tenant_entitlements
 from .runs import dispatch, preflight_new_repository_run, queue_run
 from .runtime import (
     Session,
