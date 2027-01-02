@@ -34,9 +34,7 @@ def _enable_rls(table: str) -> None:
     op.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
     op.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
     op.execute(f"DROP POLICY IF EXISTS tenant_isolation ON {table}")
-    op.execute(
-        f"CREATE POLICY tenant_isolation ON {table} USING ({scope}) WITH CHECK ({scope})"
-    )
+    op.execute(f"CREATE POLICY tenant_isolation ON {table} USING ({scope}) WITH CHECK ({scope})")
 
 
 def upgrade() -> None:

@@ -72,7 +72,11 @@ def validate_alert_webhook_url(
     host = parsed.hostname.lower().rstrip(".")
     path = parsed.path or ""
 
-    is_slack = host in SLACK_WEBHOOK_HOSTS and path.startswith("/services/") and len(path) > len("/services/")
+    is_slack = (
+        host in SLACK_WEBHOOK_HOSTS
+        and path.startswith("/services/")
+        and len(path) > len("/services/")
+    )
     is_discord = (
         host in DISCORD_WEBHOOK_HOSTS
         and path.startswith("/api/webhooks/")
@@ -84,9 +88,7 @@ def validate_alert_webhook_url(
             raise ValueError("Slack webhook URL must target https://hooks.slack.com/services/...")
     elif provider == "discord":
         if not is_discord:
-            raise ValueError(
-                "Discord webhook URL must target https://discord.com/api/webhooks/..."
-            )
+            raise ValueError("Discord webhook URL must target https://discord.com/api/webhooks/...")
     elif not (is_slack or is_discord):
         raise ValueError(
             "Webhook URL must target hooks.slack.com/services/... or discord.com/api/webhooks/..."
@@ -198,9 +200,7 @@ async def deliver_alert_to_channel(
         )
         if not webhook_url:
             raise ValueError("Webhook URL could not be decrypted")
-        validate_alert_webhook_url(
-            webhook_url, channel.provider, check_dns=(http_client is None)
-        )
+        validate_alert_webhook_url(webhook_url, channel.provider, check_dns=(http_client is None))
         payload = format_alert_payload(channel.provider, event_type, title, summary, url)
         if http_client is not None:
             resp = await http_client.post(webhook_url, json=payload, timeout=10.0)

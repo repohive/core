@@ -1,4 +1,5 @@
 """Authoritative enabled-repository quota. Discovery and pause do not spend a slot."""
+
 from dataclasses import dataclass
 
 from repohive_contracts.core import Plan
@@ -19,16 +20,18 @@ class RepositoryQuota:
 
 class RepositoryLimitReached(PermissionError):
     def __init__(self, quota: RepositoryQuota):
-        super().__init__("The workspace repository limit is reached. Deactivate a repository before activating another.")
+        super().__init__(
+            "The workspace repository limit is reached. Deactivate a repository before activating another."
+        )
         self.quota = quota
 
 
 async def enabled_repository_count(s: AsyncSession) -> int:
     return (
         await s.scalar(
-            select(func.count()).select_from(Repository).where(
-                Repository.tenant_id == s.info["tenant_id"], Repository.enabled.is_(True)
-            )
+            select(func.count())
+            .select_from(Repository)
+            .where(Repository.tenant_id == s.info["tenant_id"], Repository.enabled.is_(True))
         )
         or 0
     )

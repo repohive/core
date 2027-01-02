@@ -263,9 +263,7 @@ class WorkspaceSettings(Base):
     kill_switch_reason: Mapped[str | None] = mapped_column(default=None)
     killed_at: Mapped[datetime | None] = mapped_column(default=None)
     default_require_approval: Mapped[bool] = mapped_column(default=False)
-    updated_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), onupdate=func.now()
-    )
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
 
 
 class ContactSubmission(Identity, Base):
@@ -301,9 +299,7 @@ class FeatureFlag(Base):
     stage: Mapped[str] = mapped_column(default="ga")
     min_plan: Mapped[Plan] = mapped_column(default=Plan.FREE)
     beta_eligible_plans_json: Mapped[list[str]] = mapped_column(JsonType, default=list)
-    updated_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), onupdate=func.now()
-    )
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
 
 
 class TenantBetaEnrollment(Scoped, Base):
@@ -388,12 +384,8 @@ class MobilePushToken(Scoped, Base):
     device_name: Mapped[str | None] = mapped_column(default=None)
     enabled: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), onupdate=func.now()
-    )
-    __table_args__ = (
-        Index("ix_mobile_push_tokens_tenant_enabled", "tenant_id", "enabled"),
-    )
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
+    __table_args__ = (Index("ix_mobile_push_tokens_tenant_enabled", "tenant_id", "enabled"),)
 
 
 class WorkspaceInvite(Scoped, Base):
@@ -417,9 +409,7 @@ class WorkspaceInvite(Scoped, Base):
 
 class PasswordResetToken(Identity, Base):
     __tablename__ = "password_reset_tokens"
-    user_id: Mapped[UUID] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), index=True
-    )
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     token_hash: Mapped[str] = mapped_column(unique=True, index=True)
     expires_at: Mapped[datetime]
     used_at: Mapped[datetime | None] = mapped_column(default=None)
@@ -437,12 +427,8 @@ class AlertChannel(Scoped, Base):
     last_error: Mapped[str | None] = mapped_column(Text, default=None)
     last_sent_at: Mapped[datetime | None] = mapped_column(default=None)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), onupdate=func.now()
-    )
-    __table_args__ = (
-        Index("ix_alert_channels_tenant_enabled", "tenant_id", "enabled"),
-    )
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
+    __table_args__ = (Index("ix_alert_channels_tenant_enabled", "tenant_id", "enabled"),)
 
 
 class ScheduledRun(Scoped, Base):
@@ -457,9 +443,7 @@ class ScheduledRun(Scoped, Base):
     next_run_at: Mapped[datetime | None] = mapped_column(default=None, index=True)
     last_run_id: Mapped[UUID | None] = mapped_column(default=None)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), onupdate=func.now()
-    )
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
     __table_args__ = (
         tenant_fk("repo_id", "repositories"),
         Index("ix_scheduled_runs_tenant_enabled", "tenant_id", "enabled"),
@@ -476,9 +460,7 @@ class SandboxRunnerConfig(Scoped, Base):
     last_validation_status: Mapped[str | None] = mapped_column(default=None)
     last_validation_error: Mapped[str | None] = mapped_column(Text, default=None)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), onupdate=func.now()
-    )
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
     __table_args__ = (UniqueConstraint("tenant_id"),)
 
 
@@ -492,9 +474,7 @@ class SsoConfiguration(Scoped, Base):
     enforce_sso: Mapped[bool] = mapped_column(default=False)
     enabled: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), onupdate=func.now()
-    )
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
     __table_args__ = (UniqueConstraint("tenant_id"),)
 
 
@@ -520,9 +500,7 @@ class SsoDomainRoute(Base):
     enabled: Mapped[bool] = mapped_column(default=False)
     enforce_sso: Mapped[bool] = mapped_column(default=False)
     verified: Mapped[bool] = mapped_column(default=True)
-    updated_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), onupdate=func.now()
-    )
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
 
 
 class SamlConsumedAssertion(Base):
@@ -557,9 +535,7 @@ class GithubInstallationRoute(Base):
 
 class EmailVerificationToken(Identity, Base):
     __tablename__ = "email_verification_tokens"
-    user_id: Mapped[UUID] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), index=True
-    )
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     token_hash: Mapped[str] = mapped_column(unique=True, index=True)
     expires_at: Mapped[datetime]
     used_at: Mapped[datetime | None] = mapped_column(default=None)

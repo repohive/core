@@ -90,9 +90,7 @@ def upgrade() -> None:
     op.create_index(
         op.f("ix_user_sessions_tenant_id"), "user_sessions", ["tenant_id"], unique=False
     )
-    op.create_index(
-        op.f("ix_user_sessions_user_id"), "user_sessions", ["user_id"], unique=False
-    )
+    op.create_index(op.f("ix_user_sessions_user_id"), "user_sessions", ["user_id"], unique=False)
     op.create_index(
         op.f("ix_user_sessions_token_hash"), "user_sessions", ["token_hash"], unique=True
     )

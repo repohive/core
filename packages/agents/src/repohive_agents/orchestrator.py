@@ -376,6 +376,7 @@ class AgentLoopOrchestrator:
         task: ApprovedTask | None = None,
         byok: bool = False,
         journal: Callable[[str, dict, dict, int], Awaitable[None]] | None = None,
+        repo_name: str | None = None,
     ) -> AgentProposal:
         """Run setup and the agent on an already leased, credential-free checkout."""
         setup, preparatory_steps, model = self._prepare_run(agent, config, task, head_sha)
@@ -400,6 +401,7 @@ class AgentLoopOrchestrator:
                 preparatory_steps,
                 usage,
                 journal,
+                repo_name,
             )
         return await self._read_only_loop(
             agent,
@@ -611,6 +613,7 @@ class AgentLoopOrchestrator:
         steps: int,
         usage: Usage,
         journal: Callable[[str, dict, dict, int], Awaitable[None]] | None,
+        repo_name: str | None = None,
     ) -> AgentProposal:
         spec = AGENTS[agent]
         skill = config.skills.get(
@@ -730,6 +733,7 @@ class AgentLoopOrchestrator:
                 edits_made=edits_made,
                 commands_after_last_edit=commands_after_last_edit,
                 reviewer=independent_review,
+                repo_name=repo_name,
             )
             attempt_dict = {
                 **outcome.attempt_record.model_dump(mode="json"),
@@ -933,6 +937,7 @@ class AgentLoopOrchestrator:
                         edits_made=edits_made,
                         commands_after_last_edit=commands_after_last_edit,
                         reviewer=independent_review,
+                        repo_name=repo_name,
                     )
                     attempt_dict = outcome.attempt_record.model_dump(mode="json")
                     attempts.append(attempt_dict)

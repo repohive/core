@@ -44,7 +44,7 @@ def check_entitlements(
 ) -> None:
     if min(active, sandbox_seconds, requested_seconds) < 0:
         raise ValueError("Usage and reservations must be nonnegative")
-    if (self_hosted() if is_self_hosted is None else is_self_hosted):
+    if self_hosted() if is_self_hosted is None else is_self_hosted:
         return
     limits = PLANS[plan]
     if (

@@ -243,3 +243,158 @@ def test_sanitize_keeps_links_and_neutralizes_mentions_and_dangerous_schemes():
     assert "<b>" not in out
     assert "javascript:" not in out
     assert "[a]" not in out
+
+
+_REPO = "stashdev-arcade/tile-tangle-bot"
+
+
+def _fetch_map(table):
+    calls = []
+
+    async def fetcher(url):
+        calls.append(url)
+        return table.get(url, 404)
+
+    fetcher.calls = calls
+    return fetcher
+
+
+async def _gate_with(runner, sha, request, finish, policy, fetcher, repo_name=_REPO):
+    config = BaseConfiguration(sha, policy, RepoEnvironment(), {})
+    contract = build_task_contract("fix", request, config)
+    return await evaluate_completion_gate(
+        attempt=1,
+        agent="fix",
+        contract=contract,
+        finish_args=finish,
+        runner=runner,
+        config=config,
+        scope=(),
+        task_key=None,
+        edits_made=1,
+        commands_after_last_edit=[],
+        reviewer=_approve_all(),
+        url_fetcher=fetcher,
+        repo_name=repo_name,
+    )
+
+
+async def test_pr4_dead_runtime_url_is_rejected(tmp_path):
+    repo = _pr3_repo(tmp_path)
+    runner, sha = await _runner_for(repo)
+    try:
+        d = runner_dir(runner)
+        subprocess.run(  # noqa: ASYNC221
+            ["git", "-C", d, "apply", str(Path(__file__).parent / "fixtures" / "pr4" / "pr4.diff")],
+            check=True,
+        )
+        request = (FIXTURES / "issue2.md").read_text()
+        config = BaseConfiguration(sha, _policy(["npm test"]), RepoEnvironment(), {})
+        contract = build_task_contract("fix", request, config)
+        finish = FinishArgs(
+            summary="Loader and bundle.", confidence=0.9, criteria_evidence=_evidence(contract)
+        )
+        outcome = await _gate_with(
+            runner, sha, request, finish, _policy(["npm test"]), _fetch_map({})
+        )
+    finally:
+        await runner.stop()
+    assert not outcome.accepted
+    joined = "\n".join(outcome.reasons)
+    assert "https://tiletangle.stashdev.com/bookmarklet-bundle.js" in joined
+    assert "HTTP 404" in joined
+
+
+async def test_jsdelivr_url_for_file_added_by_change_passes_without_network(tmp_path):
+    repo = _pr3_repo(tmp_path)
+    runner, sha = await _runner_for(repo)
+    fetcher = _fetch_map({})
+    try:
+        d = Path(runner_dir(runner))
+        subprocess.run(  # noqa: ASYNC221
+            [
+                "git",
+                "-C",
+                str(d),
+                "apply",
+                str(Path(__file__).parent / "fixtures" / "pr4" / "pr4.diff"),
+            ],
+            check=True,
+        )
+        dead = "https://tiletangle.stashdev.com/bookmarklet-bundle.js?v=1.0.0"
+        live = "https://cdn.jsdelivr.net/gh/stashdev-arcade/tile-tangle-bot@main/dist/tile-tangle-bot.bundle.js"
+        for name in ("dist/bookmarklet.txt", "scripts/build.mjs", "README.md"):
+            p = d / name
+            p.write_text(
+                p.read_text().replace(dead, live + "?v=1.0.0").replace(dead.split("?")[0], live)
+            )
+        request = (FIXTURES / "issue2.md").read_text()
+        config = BaseConfiguration(sha, _policy(["npm test"]), RepoEnvironment(), {})
+        contract = build_task_contract("fix", request, config)
+        finish = FinishArgs(
+            summary="Loader and bundle.", confidence=0.9, criteria_evidence=_evidence(contract)
+        )
+        outcome = await _gate_with(runner, sha, request, finish, _policy(["npm test"]), fetcher)
+    finally:
+        await runner.stop()
+    assert outcome.accepted, "\n".join(outcome.reasons)
+    assert not any("jsdelivr" in c for c in fetcher.calls)
+
+
+async def test_jsdelivr_url_for_missing_repo_file_is_rejected(tmp_path):
+    repo = _pr3_repo(tmp_path)
+    runner, sha = await _runner_for(repo)
+    try:
+        d = Path(runner_dir(runner))
+        subprocess.run(  # noqa: ASYNC221
+            [
+                "git",
+                "-C",
+                str(d),
+                "apply",
+                str(Path(__file__).parent / "fixtures" / "pr4" / "pr4.diff"),
+            ],
+            check=True,
+        )
+        dead = "https://tiletangle.stashdev.com/bookmarklet-bundle.js?v=1.0.0"
+        wrong = "https://cdn.jsdelivr.net/gh/stashdev-arcade/tile-tangle-bot@main/dist/missing.bundle.js"
+        for name in ("dist/bookmarklet.txt", "scripts/build.mjs", "README.md"):
+            p = d / name
+            p.write_text(p.read_text().replace(dead, wrong).replace(dead.split("?")[0], wrong))
+        request = (FIXTURES / "issue2.md").read_text()
+        config = BaseConfiguration(sha, _policy(["npm test"]), RepoEnvironment(), {})
+        contract = build_task_contract("fix", request, config)
+        finish = FinishArgs(
+            summary="Loader and bundle.", confidence=0.9, criteria_evidence=_evidence(contract)
+        )
+        outcome = await _gate_with(
+            runner, sha, request, finish, _policy(["npm test"]), _fetch_map({wrong: 200})
+        )
+    finally:
+        await runner.stop()
+    assert not outcome.accepted
+    assert any("dist/missing.bundle.js" in r and "does not exist" in r for r in outcome.reasons)
+
+
+def test_runtime_url_extraction_and_repo_mapping():
+    from repohive_agents.completeness import repo_path_for_url, runtime_urls
+
+    changes = {
+        "dist/bookmarklet.txt": "javascript:var s=document.createElement('script');s.src='https://a.example/x.js?v=1';",
+        "src/a.js": "fetch(\"https://b.example/data.json\"); import('https://c.example/m.js'); const u='https://ignored.example/readme';",
+        "README.md": "The bundle is served at https://d.example/bundle.js. \nThe project homepage is https://e.example/docs.js.",
+    }
+    urls = runtime_urls(changes)
+    assert set(urls) == {
+        "https://a.example/x.js?v=1",
+        "https://b.example/data.json",
+        "https://c.example/m.js",
+        "https://d.example/bundle.js",
+    }
+    assert repo_path_for_url("https://cdn.jsdelivr.net/gh/O/R@main/dist/b.js", "o/r") == "dist/b.js"
+    assert repo_path_for_url("https://cdn.jsdelivr.net/gh/o/r/dist/b.js", "o/r") == "dist/b.js"
+    assert (
+        repo_path_for_url("https://raw.githubusercontent.com/o/r/main/dist/b.js", "o/r")
+        == "dist/b.js"
+    )
+    assert repo_path_for_url("https://cdn.jsdelivr.net/gh/other/r@main/dist/b.js", "o/r") is None

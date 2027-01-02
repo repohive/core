@@ -47,9 +47,7 @@ def upgrade() -> None:
         "workspace_settings",
         sa.Column("global_kill_switch", sa.Boolean(), nullable=False, server_default=sa.false()),
     )
-    op.add_column(
-        "workspace_settings", sa.Column("kill_switch_reason", sa.String(), nullable=True)
-    )
+    op.add_column("workspace_settings", sa.Column("kill_switch_reason", sa.String(), nullable=True))
     op.add_column(
         "workspace_settings",
         sa.Column("killed_at", sa.DateTime(timezone=True), nullable=True),
@@ -264,13 +262,9 @@ def downgrade() -> None:
     """Downgrade schema."""
     op.drop_index(op.f("ix_policy_snapshots_tenant_id"), table_name="policy_snapshots")
     op.drop_table("policy_snapshots")
-    op.drop_index(
-        op.f("ix_write_action_receipts_created_at"), table_name="write_action_receipts"
-    )
+    op.drop_index(op.f("ix_write_action_receipts_created_at"), table_name="write_action_receipts")
     op.drop_index("ix_receipts_tenant_status", table_name="write_action_receipts")
-    op.drop_index(
-        op.f("ix_write_action_receipts_tenant_id"), table_name="write_action_receipts"
-    )
+    op.drop_index(op.f("ix_write_action_receipts_tenant_id"), table_name="write_action_receipts")
     op.drop_table("write_action_receipts")
     op.drop_index(op.f("ix_audit_logs_created_at"), table_name="audit_logs")
     op.drop_index(op.f("ix_audit_logs_action"), table_name="audit_logs")

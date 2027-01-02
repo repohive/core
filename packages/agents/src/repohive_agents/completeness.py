@@ -5,6 +5,7 @@ import posixpath
 import re
 import shlex
 from collections.abc import Awaitable, Callable, Mapping
+from urllib.parse import unquote, urlsplit
 
 from pydantic import Field
 from repohive_contracts.core import Contract
@@ -102,7 +103,7 @@ def find_placeholder_markers(patch: str, base_contents: Mapping[str, str | None]
 # --------------------------------------------------------------------------------------
 
 _PATH_RE = re.compile(
-    r"(?<![\w./-])((?:[\w.-]+/)*[\w.-]+\.(?:m?js|cjs|css|json|txt|html|wasm|py|ts|svg))\b"
+    r"(?<![\w./@-])((?:[\w.-]+/)*[\w.-]+\.(?:m?js|cjs|css|json|txt|html|wasm|py|ts|svg))\b"
 )
 _OUTPUT_HINT = re.compile(r"(?i)(^|/)(dist|build|out|public|generated)/|\.bundle\.|\.min\.")
 _BUILD_SCRIPT = re.compile(
@@ -384,3 +385,188 @@ async def base_contents(
             continue
         result[p] = res.stdout.decode(errors="replace") if res.returncode == 0 else None
     return result
+
+
+# --------------------------------------------------------------------------------------
+# Runtime-loaded URLs
+# --------------------------------------------------------------------------------------
+
+_Q = "['\"`]"
+_RUNTIME_URL_PATTERNS = (
+    # s.src = '...', <script src="...">
+    re.compile(r"(?i)\bsrc\s*=\s*" + _Q + r"\s*(https?://[^'\"`\s]+)"),
+    re.compile(r"(?i)setAttribute\(\s*['\"]src['\"]\s*,\s*" + _Q + r"\s*(https?://[^'\"`]+)"),
+    # fetch('...'), import('...'), importScripts('...')
+    re.compile(r"(?i)\b(?:fetch|import|importScripts)\s*\(\s*" + _Q + r"\s*(https?://[^'\"`\s]+)"),
+)
+_ANY_URL = re.compile(r"https?://[^\s'\"<>)\]`]+")
+_DOC_CLAIM = re.compile(
+    r"(?i)\b(served|hosted|loaded|loads|fetched|fetch|delivered|available|published)\b"
+)
+_DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc")
+
+UrlFetcher = Callable[[str], Awaitable[int | None]]
+
+
+async def default_url_fetcher(url: str) -> int | None:
+    """HTTP status for a URL, or None when it cannot be reached."""
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+            response = await client.head(url)
+            if response.status_code in {403, 405, 501} or response.status_code >= 500:
+                response = await client.get(url)
+            return response.status_code
+    except Exception:
+        return None
+
+
+async def repo_full_name(runner: SandboxRunner, known: str | None = None) -> str | None:
+    if known and "/" in known:
+        return known.strip().lower()
+    try:
+        res = await runner.exec("git config --get remote.origin.url")
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    url = res.stdout.decode(errors="replace").strip()
+    m = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url)
+    return f"{m.group(1)}/{m.group(2)}".lower() if m else None
+
+
+def repo_path_for_url(url: str, full_name: str | None) -> str | None:
+    """Path inside this repository that a jsDelivr/raw GitHub URL serves, if it is this repo."""
+    if not full_name:
+        return None
+    parts = urlsplit(url)
+    host = parts.netloc.lower()
+    path = unquote(parts.path)
+    owner_repo = full_name.lower()
+    if host == "cdn.jsdelivr.net":
+        m = re.match(r"^/gh/([^/]+/[^/@]+)(?:@[^/]+)?/(.+)$", path)
+        if m and m.group(1).lower() == owner_repo:
+            return posixpath.normpath(m.group(2))
+    if host == "raw.githubusercontent.com":
+        m = re.match(r"^/([^/]+/[^/]+)/[^/]+/(.+)$", path)
+        if m and m.group(1).lower() == owner_repo:
+            return posixpath.normpath(m.group(2))
+    if host == "github.com":
+        m = re.match(r"^/([^/]+/[^/]+)/(?:raw|blob)/[^/]+/(.+)$", path)
+        if m and m.group(1).lower() == owner_repo:
+            return posixpath.normpath(m.group(2))
+    return None
+
+
+def github_hosted_path(url: str) -> str | None:
+    """Repository path of a jsDelivr gh/raw GitHub URL, regardless of which repository."""
+    parts = urlsplit(url)
+    host = parts.netloc.lower()
+    path = unquote(parts.path)
+    if host == "cdn.jsdelivr.net":
+        m = re.match(r"^/gh/[^/]+/[^/@]+(?:@[^/]+)?/(.+)$", path)
+    elif host == "raw.githubusercontent.com":
+        m = re.match(r"^/[^/]+/[^/]+/[^/]+/(.+)$", path)
+    else:
+        m = None
+    return posixpath.normpath(m.group(1)) if m else None
+
+
+def _is_doc_path(path: str) -> bool:
+    return path.lower().endswith(_DOC_SUFFIXES) or posixpath.basename(path).lower().startswith(
+        "readme"
+    )
+
+
+def runtime_urls(changes: Mapping[str, str | None]) -> dict[str, set[str]]:
+    """URLs loaded at runtime by changed code/generated files, plus URLs docs claim serve files."""
+    found: dict[str, set[str]] = {}
+    for path, content in changes.items():
+        if content is None:
+            continue
+        if _is_doc_path(path):
+            for line in content.splitlines():
+                if not _DOC_CLAIM.search(line):
+                    continue
+                for m in _ANY_URL.finditer(line):
+                    url = m.group(0).rstrip(".,;:!?")
+                    # Only URLs that point at a file (have an extension) are hosting claims.
+                    if re.search(r"\.[a-z0-9]{2,5}$", urlsplit(url).path, re.I):
+                        found.setdefault(url, set()).add(path)
+            continue
+        for pattern in _RUNTIME_URL_PATTERNS:
+            for m in pattern.finditer(content):
+                found.setdefault(m.group(1), set()).add(path)
+    return found
+
+
+def _real_content(body: str) -> bool:
+    code = [
+        ln
+        for ln in body.splitlines()
+        if ln.strip() and not ln.strip().startswith(("//", "#", "/*", "*", "*/"))
+    ]
+    if sum(len(ln.strip()) for ln in code) < 40:
+        return False
+    return not re.search(r"(?i)\bplaceholder\b|not[\s_-]+yet[\s_-]+published", body)
+
+
+async def check_runtime_urls(
+    runner: SandboxRunner,
+    changes: Mapping[str, str | None],
+    fetcher: UrlFetcher | None = None,
+    repo_name: str | None = None,
+) -> list[str]:
+    fetcher = fetcher or default_url_fetcher
+    urls = runtime_urls(changes)
+    if not urls:
+        return []
+    full_name = await repo_full_name(runner, repo_name)
+    tracked: set[str] | None = None
+    reasons: list[str] = []
+    for url, sources in sorted(urls.items()):
+        where = ", ".join(sorted(sources))
+        repo_path = repo_path_for_url(url, full_name)
+        if repo_path is None and full_name is None:
+            # Repository identity unknown: accept a GitHub-hosted URL only if its path
+            # exists with real content in this changed tree.
+            repo_path = github_hosted_path(url)
+            if repo_path is not None and repo_path not in changes:
+                out = (await runner.exec("git ls-files -z")).check().stdout
+                if repo_path not in {p.decode() for p in out.split(b"\0") if p}:
+                    repo_path = None
+        if repo_path is not None:
+            if tracked is None:
+                out = (await runner.exec("git ls-files -z")).check().stdout
+                tracked = {p.decode() for p in out.rstrip(b"\0").split(b"\0") if p}
+            body = changes.get(repo_path)
+            if body is None and repo_path in tracked and repo_path not in changes:
+                try:
+                    body = await runner.read_file(repo_path)
+                except Exception:
+                    body = None
+            if body is None:
+                reasons.append(
+                    f"`{where}` loads `{url}`, but `{repo_path}` does not exist in the changed tree."
+                )
+            elif not _real_content(body):
+                reasons.append(
+                    f"`{where}` loads `{url}`, but `{repo_path}` has no real content in the changed tree."
+                )
+            continue
+        status = await fetcher(url)
+        if status is None or not 200 <= status < 300:
+            hint = ""
+            if full_name:
+                hint = (
+                    " If the file is built in this repository, load it from "
+                    f"https://cdn.jsdelivr.net/gh/{full_name}@main/<path> and commit that path."
+                )
+            reasons.append(
+                f"`{where}` loads `{url}`, which "
+                + (f"returned HTTP {status}" if status is not None else "could not be reached")
+                + "."
+                + hint
+            )
+    return reasons

@@ -104,6 +104,8 @@ async def evaluate_completion_gate(
     edits_made: int,
     commands_after_last_edit: list[CommandRecord],
     reviewer: Reviewer | None = None,
+    url_fetcher: completeness.UrlFetcher | None = None,
+    repo_name: str | None = None,
 ) -> GateOutcome:
     """Validate actual workspace diff, policy scope, repo verify commands, completeness
     (no placeholders, referenced artifacts real and built), criteria evidence, and an
@@ -218,6 +220,9 @@ async def evaluate_completion_gate(
         reasons.extend(completeness.find_placeholder_markers(patch, base))
         reasons.extend(await completeness.check_referenced_artifacts(runner, contract, changes))
         reasons.extend(completeness.check_criteria_deterministically(contract, changes))
+        reasons.extend(
+            await completeness.check_runtime_urls(runner, changes, url_fetcher, repo_name)
+        )
         if (
             completeness.task_involves_build(contract)
             and config.policy.verify.commands

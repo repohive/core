@@ -33,7 +33,9 @@ class TaskContract(Contract):
         if self.verify_commands:
             lines.append("Repository verify commands: " + " && ".join(self.verify_commands))
         if self.acceptance_criteria:
-            lines.append("Acceptance criteria (you MUST provide observed evidence for each when calling finish):")
+            lines.append(
+                "Acceptance criteria (you MUST provide observed evidence for each when calling finish):"
+            )
             for c in self.acceptance_criteria:
                 tag = "required" if c.required else "optional"
                 lines.append(f"- [{c.id}] ({tag}) {c.description}")

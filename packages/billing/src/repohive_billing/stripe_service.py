@@ -39,9 +39,7 @@ class StripeBillingService:
     def _plan_for_price(self, price_id: str) -> Plan | None:
         # Reconcile only the selected price. An unrelated, unconfigured tier
         # must not block a valid checkout or an existing subscription.
-        matches = [
-            plan for plan, value in self.prices.items() if value.strip() == price_id.strip()
-        ]
+        matches = [plan for plan, value in self.prices.items() if value.strip() == price_id.strip()]
         if not matches:
             return None
         if (

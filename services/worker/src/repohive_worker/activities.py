@@ -233,6 +233,8 @@ class AgentActivities:
             task = await self._task(s, run)
             context = (await get_step(s, ref, JournalSeq.DISPATCH)).input
             byok = (await get_step(s, ref, JournalSeq.BASE_POLICY)).output["byok"]
+            repo_row = await s.get(Repository, run.repo_id)
+            repo_full_name = repo_row.full_name if repo_row is not None else None
             ws = await s.get(WorkspaceSettings, ref.tenant_id)
             ws_budget = getattr(ws, "run_token_budget", None) if ws else None
             ws_model = ws.default_model if ws else None
@@ -268,6 +270,7 @@ class AgentActivities:
                     byok=byok,
                     journal=journal,
                     usage=usage,
+                    repo_name=repo_full_name,
                 )
             used_model = proposal.model or ws_model
             output = dict(

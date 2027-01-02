@@ -46,9 +46,7 @@ def upgrade() -> None:
     op.create_index(
         "ix_workspace_invites_tenant_id", "workspace_invites", ["tenant_id"], if_not_exists=pg
     )
-    op.create_index(
-        "ix_workspace_invites_email", "workspace_invites", ["email"], if_not_exists=pg
-    )
+    op.create_index("ix_workspace_invites_email", "workspace_invites", ["email"], if_not_exists=pg)
     op.create_index(
         "ix_workspace_invites_token_hash",
         "workspace_invites",

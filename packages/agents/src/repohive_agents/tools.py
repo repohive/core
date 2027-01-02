@@ -18,12 +18,18 @@ class ListFilesArgs(Contract):
         default="",
         description="Optional relative directory prefix to filter tracked files (e.g. 'src/').",
     )
-    limit: int = Field(default=200, ge=1, le=1000, description="Max number of file paths to return.")
+    limit: int = Field(
+        default=200, ge=1, le=1000, description="Max number of file paths to return."
+    )
 
 
 class SearchFilesArgs(Contract):
-    pattern: str = Field(min_length=1, description="Regex or literal text to search for via git grep.")
-    path_prefix: str = Field(default="", description="Optional relative path or directory to narrow search.")
+    pattern: str = Field(
+        min_length=1, description="Regex or literal text to search for via git grep."
+    )
+    path_prefix: str = Field(
+        default="", description="Optional relative path or directory to narrow search."
+    )
     max_results: int = Field(default=60, ge=1, le=200, description="Max matching lines to return.")
 
 
@@ -84,9 +90,7 @@ class FinishArgs(Contract):
     risk_notes: list[str] = Field(
         default_factory=list, description="Any residual risks, caveats, or follow-ups."
     )
-    actions: list[str] = Field(
-        default_factory=list, description="List of key actions performed."
-    )
+    actions: list[str] = Field(default_factory=list, description="List of key actions performed.")
     citations: list[str] = Field(
         default_factory=list, description="Relevant file paths or symbols touched."
     )
@@ -201,7 +205,10 @@ def summarize_tool_args(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "run_command":
         return {"command": str(args.get("command") or "")[:300]}
     if name == "search_files":
-        return {"pattern": str(args.get("pattern") or "")[:120], "path_prefix": args.get("path_prefix", "")}
+        return {
+            "pattern": str(args.get("pattern") or "")[:120],
+            "path_prefix": args.get("path_prefix", ""),
+        }
     if name == "list_files":
         return {"path_prefix": args.get("path_prefix", "")}
     if name == "apply_patch":

@@ -266,9 +266,7 @@ async def resolve_all_entitlements(
     tid = s.info["tenant_id"]
     now = datetime.now(UTC)
 
-    db_flags = {
-        row.key: row for row in (await s.scalars(select(FeatureFlag))).all()
-    }
+    db_flags = {row.key: row for row in (await s.scalars(select(FeatureFlag))).all()}
     enrollments = {
         row.feature_key: row
         for row in (
@@ -281,9 +279,7 @@ async def resolve_all_entitlements(
         row.feature_key: row
         for row in (
             await s.scalars(
-                select(TenantEntitlementOverride).where(
-                    TenantEntitlementOverride.tenant_id == tid
-                )
+                select(TenantEntitlementOverride).where(TenantEntitlementOverride.tenant_id == tid)
             )
         ).all()
     }
