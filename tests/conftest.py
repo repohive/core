@@ -35,9 +35,12 @@ PULL = {
 }
 
 
-def pytest_configure():
+def pytest_configure(config):
     # LiteLLM otherwise starts a remote pricing refresh during test collection.
     os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+    config.addinivalue_line(
+        "markers", "real_completion_review: do not auto-approve independent completion reviews"
+    )
 
 
 class GitHubFixture:
@@ -248,3 +251,67 @@ async def platform(tmp_path):
             )
             assert r.status_code == 200
             yield Platform(app, api, gh, access, starter)
+
+
+def _approving_review_response(messages):
+    """Structured 'all criteria met' answer for the independent completion review."""
+    import re
+
+    from litellm import ModelResponse
+
+    text = "\n".join(str(m.get("content") or "") for m in messages)
+    ids = list(dict.fromkeys(re.findall(r"^- \[(C-[\w-]+)\] \(required\)", text, re.M)))
+    body = {
+        "verdicts": [{"id": i, "met": True, "reason": "test reviewer"} for i in ids],
+        "incomplete_or_placeholder": False,
+        "problems": [],
+    }
+    return ModelResponse(
+        model="openai/gpt-4.1",
+        choices=[{"message": {"role": "assistant", "content": json.dumps(body)}}],
+        usage={"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+    )
+
+
+def _is_review_call(kwargs) -> bool:
+    messages = kwargs.get("messages") or []
+    return bool(messages) and "INDEPENDENT COMPLETION REVIEW" in str(
+        messages[0].get("content") or ""
+    )
+
+
+from unittest.mock import AsyncMock as _AsyncMock  # noqa: E402
+
+_orig_asyncmock_init = _AsyncMock.__init__
+
+
+def _wrap_review(mock):
+    original = mock.side_effect
+    iterator = iter(original) if isinstance(original, (list, tuple)) else original
+
+    async def side_effect(*args, **kwargs):
+        if _is_review_call(kwargs) or any("INDEPENDENT COMPLETION REVIEW" in str(a) for a in args):
+            messages = kwargs.get("messages") or next(a for a in args if isinstance(a, list))
+            return _approving_review_response(messages)
+        if callable(iterator):
+            result = iterator(*args, **kwargs)
+            if hasattr(result, "__await__"):
+                return await result
+            return result
+        if hasattr(iterator, "__next__"):
+            item = next(iterator)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+        return mock.return_value
+
+    mock.side_effect = side_effect
+
+
+def _asyncmock_init(self, *args, **kwargs):
+    _orig_asyncmock_init(self, *args, **kwargs)
+    if isinstance(kwargs.get("side_effect"), (list, tuple)):
+        _wrap_review(self)
+
+
+_AsyncMock.__init__ = _asyncmock_init

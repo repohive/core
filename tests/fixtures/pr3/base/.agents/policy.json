@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "verify": {
+    "setup": null,
+    "commands": [
+      "npm test"
+    ],
+    "timeoutSec": 900
+  },
+  "triggers": {
+    "commands": {
+      "/triage": "triage",
+      "/fix": "fix",
+      "/review": "review",
+      "/rebase": "rebase",
+      "/bump-deps": "bump_deps",
+      "/plan": "plan",
+      "/build": "build"
+    },
+    "labels": {
+      "repohive:triage": "triage",
+      "repohive:fix": "fix",
+      "repohive:review": "review",
+      "repohive:rebase": "rebase",
+      "repohive:bump_deps": "bump_deps",
+      "repohive:plan": "plan",
+      "repohive:build": "build"
+    },
+    "allowedActors": [],
+    "authorAssociations": [
+      "OWNER",
+      "MEMBER",
+      "COLLABORATOR"
+    ]
+  },
+  "agents": {
+    "triage": {
+      "requireWriteApproval": false,
+      "enabled": true,
+      "allow": [
+        "**"
+      ],
+      "deny": [
+        ".github/workflows/**",
+        ".agents/**"
+      ],
+      "autoMerge": false,
+      "maxFilesChanged": null,
+      "maxDiffLines": null,
+      "model": null
+    },
+    "fix": {
+      "requireWriteApproval": false,
+      "enabled": true,
+      "allow": [
+        "**"
+      ],
+      "deny": [
+        ".github/workflows/**",
+        ".agents/**"
+      ],
+      "autoMerge": false,
+      "maxFilesChanged": null,
+      "maxDiffLines": null,
+      "model": null
+    },
+    "review": {
+      "requireWriteApproval": false,
+      "enabled": true,
+      "allow": [
+        "**"
+      ],
+      "deny": [
+        ".github/workflows/**",
+        ".agents/**"
+      ],
+      "autoMerge": false,
+      "maxFilesChanged": null,
+      "maxDiffLines": null,
+      "model": null
+    },
+    "rebase": {
+      "requireWriteApproval": false,
+      "enabled": true,
+      "allow": [
+        "**"
+      ],
+      "deny": [
+        ".github/workflows/**",
+        ".agents/**"
+      ],
+      "autoMerge": false,
+      "maxFilesChanged": null,
+      "maxDiffLines": null,
+      "model": null
+    },
+    "bump_deps": {
+      "requireWriteApproval": false,
+      "enabled": true,
+      "allow": [
+        "**"
+      ],
+      "deny": [
+        ".github/workflows/**",
+        ".agents/**"
+      ],
+      "autoMerge": false,
+      "maxFilesChanged": null,
+      "maxDiffLines": null,
+      "model": null
+    },
+    "plan": {
+      "requireWriteApproval": false,
+      "enabled": true,
+      "allow": [
+        "**"
+      ],
+      "deny": [
+        ".github/workflows/**",
+        ".agents/**"
+      ],
+      "autoMerge": false,
+      "maxFilesChanged": null,
+      "maxDiffLines": null,
+      "model": null
+    },
+    "build": {
+      "requireWriteApproval": true,
+      "enabled": true,
+      "allow": [
+        "**"
+      ],
+      "deny": [
+        ".github/workflows/**",
+        ".agents/**"
+      ],
+      "autoMerge": false,
+      "maxFilesChanged": null,
+      "maxDiffLines": null,
+      "model": null
+    }
+  },
+  "maxFilesChanged": 15,
+  "maxDiffLines": 1000,
+  "modelOverrides": {},
+  "mentionPolicy": "neutralize"
+}

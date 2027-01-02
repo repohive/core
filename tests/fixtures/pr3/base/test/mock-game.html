@@ -1,0 +1,17 @@
+<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>mock</title></head><body>
+<div class="world"><div class="match">
+<section class="arena" id="arena"><div class="turnInfo"><h1 id="turn-heading">Your turn!</h1></div>
+<div class="board" style="display:grid;grid-template-columns:repeat(5, minmax(0, 1fr));width:300px" role="group" aria-label="Game board" id="b"></div>
+<div class="console"><p class="hint"></p><div class="keyboard" role="group" aria-label="Letters" id="k"></div>
+<div class="controls"><button class="secondary">Pass</button><button class="primary">Drop letter</button></div></div></section>
+<aside class="scoreSheet sheet"><div class="roster"><h2>Scoreboard<span>ABC123</span></h2><ul><li>A</li><li>B</li></ul></div>
+<div class="words" id="word-stash"><h2>Word stash <span>0</span></h2><p>No words yet.</p></div></aside>
+</div></div>
+<script>
+const size=5; const board=Array(25).fill(null); board[12]='O'; board[13]='O';
+const b=document.getElementById('b');
+board.forEach((v,i)=>{const c=document.createElement('button');c.className='cell'+(v?' filled':'');c.textContent=v||'';c.disabled=!!v;b.appendChild(c);});
+const k=document.getElementById('k');
+for (const row of ['QWERTYUIOP','ASDFGHJKL','ZXCVBNM']){const d=document.createElement('div');for(const l of row){const x=document.createElement('button');x.textContent=l;x.setAttribute('aria-pressed','false');d.appendChild(x);}k.appendChild(d);}
+window.__gameClicks=0; document.addEventListener('click',e=>{if(e.target.closest('.board,.keyboard,.controls'))window.__gameClicks++;},true);
+</script></body></html>

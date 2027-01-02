@@ -149,12 +149,12 @@ async def test_base_tree_and_write_boundary():
         gate = await GitHubWriteGate.from_base(reader, "triage", report, uuid4(), authorize)
         assert gate.config.skills[".agents/skills/triage.md"] == "Trusted skill"
         await gate.comment(
-            1, "@org/team @user <img src='https://example.com/a'> ![x](https://evil.invalid)"
+            1, "@org/team @user <img src='javascript:alert(1)'> ![x](javascript:evil)"
         )
         with pytest.raises(PermissionError):
             await gate.comment(1, "revoked")
         assert len(writes) == 1
-        assert all(s not in writes[0]["body"] for s in ("@org", "@user", "<img", "![", "https:"))
+        assert all(s not in writes[0]["body"] for s in ("@org", "@user", "<img", "![", "javascript:"))
 
 
 async def test_token_scope_cache_and_clone_revocation():

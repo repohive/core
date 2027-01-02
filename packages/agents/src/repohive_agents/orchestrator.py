@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import shlex
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, nullcontext
@@ -39,6 +40,7 @@ from repohive_policy.loader import BaseConfiguration, commit_sha
 from repohive_sandbox.runner import SandboxRunner
 
 from . import build, bump_deps, fix, plan, rebase, review, triage
+from .completeness import DiffReview, review_messages
 from .contract import TaskContract, build_task_contract
 from .definition import WriteAction, writes_code
 from .gate import (
@@ -189,6 +191,17 @@ def default_skill(agent: AgentName) -> str:
     return (Path(__file__).resolve().parents[2] / "default_skills" / (agent + ".md")).read_text()
 
 
+def _honest_summary(summary: str, verify_status: str) -> str:
+    """The agent cannot claim verification passed unless the gate's verify actually passed."""
+    if verify_status == "passed":
+        return summary
+    return re.sub(
+        r"(?i)\b(verification|verify|tests?|checks?)(\s*[:=]?\s*|\s+(?:all\s+)?)(passed|passing|pass|succeeded|green)\b",
+        lambda m: f"{m.group(1)} {verify_status} (not confirmed by the Completion Gate)",
+        summary,
+    )
+
+
 def _build_evidence_report(
     agent: AgentName,
     finish_args: FinishArgs,
@@ -211,7 +224,7 @@ def _build_evidence_report(
             derived_actions.append(f"Ran `{rec.command}` (exit {rec.exit_code})")
     citations = list(finish_args.citations) or files_changed[:15]
     base_fields: dict[str, Any] = {
-        "summary": finish_args.summary.strip(),
+        "summary": _honest_summary(finish_args.summary.strip(), verify_status),
         "confidence": finish_args.confidence,
         "actions": derived_actions,
         "citations": citations,
@@ -657,6 +670,21 @@ class AgentLoopOrchestrator:
         commands_after_last_edit: list[CommandRecord] = []
         attempts: list[dict[str, Any]] = []
 
+        async def independent_review(contract, patch, changes, verify_text):
+            """Separate model call that judges the diff against every acceptance criterion."""
+            result = await self.router.complete(
+                tenant_id,
+                review_messages(contract, patch, changes, verify_text),
+                DiffReview,
+                byok=byok,
+                preferred_model=model,
+                token_budget=self.token_budget - usage.tokens,
+                usage=usage,
+            )
+            if result.parsed is None:
+                raise ValueError("reviewer returned no structured verdict")
+            return result.parsed
+
         async def salvage(reason: str) -> AgentProposal | None:
             """Budget ran out. If the workspace already holds a verified, substantive change,
             let the Completion Gate decide on observed evidence instead of discarding the work.
@@ -701,6 +729,7 @@ class AgentLoopOrchestrator:
                 task_key=task.key if task else None,
                 edits_made=edits_made,
                 commands_after_last_edit=commands_after_last_edit,
+                reviewer=independent_review,
             )
             attempt_dict = {
                 **outcome.attempt_record.model_dump(mode="json"),
@@ -903,6 +932,7 @@ class AgentLoopOrchestrator:
                         task_key=task.key if task else None,
                         edits_made=edits_made,
                         commands_after_last_edit=commands_after_last_edit,
+                        reviewer=independent_review,
                     )
                     attempt_dict = outcome.attempt_record.model_dump(mode="json")
                     attempts.append(attempt_dict)

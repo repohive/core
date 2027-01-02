@@ -1,0 +1,55 @@
+Source list
+-----------
+lib/lexicon.json holds 105,241 candidate spellings from the public-domain
+ENABLE1 word list by Alan Beale (compiler) and M. Cooper (maintainer).
+This seed list is public domain, independent of the app's license.
+
+Source: https://github.com/dolph/dictionary/blob/master/enable1.txt
+Source file SHA-256: 3f16130220645692ed49c7134e24a18504c2ca55b3c012f7290e3e77c63b1a89
+
+To reproduce lib/lexicon.json, take all source lines matching ^[a-z]{2,9}$,
+uppercase them, join with single spaces in file order, and encode as one
+JSON string followed by a newline.
+
+Scoring vocabulary and definitions
+----------------------------------
+lib/playable.json and lib/meaning-data/part*.ts are generated together
+from the same keys. Gameplay uses only this subset, not the full seed list.
+The generated data incorporates modified Princeton WordNet 3.0 material.
+See WORDNET-LICENSE.txt for the copyright notice, license and disclaimer.
+
+Source: https://wordnetcode.princeton.edu/3.0/WNdb-3.0.tar.gz
+Archive SHA-256: 658b1ba191f5f98c2e9bae3e25c186013158f30ef779f191d2a44e5d25046dc8
+
+From the repository root, after obtaining the archive:
+  python3 scripts/build-meanings.py /path/to/WNdb-3.0.tar.gz
+  npm test
+
+The game has an explicit set of familiar two-letter words (IS, not SI).
+For 3–9 letters it selects concise WordNet senses, adds common everyday
+words and regular inflections backed by both the source vocabulary and
+a defined base, and excludes OOT to keep the TO + TOO example at 5 points.
+Each playable word has a local gloss, not necessarily every possible sense.
+No player submissions are sent to a third-party dictionary or AI service.
+
+Casual play filters exact spellings, not substrings or word classes.
+The exclusions in scripts/build-meanings.py cover NTH (an ordinal
+placeholder), some specialist notation, signal and letter names, and
+a few dialect forms. Such stems also do not generate new inflections.
+NINTH and MONTH still count; ordinary words such as SIN, TAN, COT, EMU,
+DAL and WON remain playable even if they also have a technical sense.
+
+Direct plural rule
+------------------
+The generator no longer supplies regular noun plurals as bonus words.
+It derives candidates from eligible WordNet noun stems and checks ENABLE,
+rather than removing every spelling ending in S. Covered patterns are
+-S, -ES (including selected doubled endings), and consonant + Y -> -IES.
+The same generated spelling is not added back through a verb sense of
+the base (e.g. CATS, BOXES, RUNS). An independent WordNet headword or
+curated meaning survives, as do verb-only forms and standalone S words
+such as NEWS, BUS, DOES, GLASSES and SITS. This is a spelling rule, not
+an attempt to infer intent or strip irregular plurals like CHILDREN.
+
+TIT scores as a songbird. TITS does not score, but adding S can still
+complete the distinct word ITS if it has not already scored this round.

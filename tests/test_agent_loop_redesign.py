@@ -154,7 +154,11 @@ async def test_comment_only_diff_rejected_then_repaired(local_runner, repo_check
             _resp(
                 tool=(
                     "replace_in_file",
-                    {"path": "app.py", "old_string": "VALUE = 0", "new_string": "VALUE = 42"},
+                    {
+                        "path": "app.py",
+                        "old_string": "# TODO: set to 42\nVALUE = 0",
+                        "new_string": "VALUE = 42",
+                    },
                 )
             ),
             _resp(

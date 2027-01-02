@@ -6,10 +6,13 @@ from typing import Literal
 
 from pydantic import Field
 from repohive_contracts.core import AgentName, Contract
+from repohive_llm.router import TokenBudgetExceeded
 from repohive_policy.gates import check_scope
 from repohive_policy.loader import BaseConfiguration, commit_sha
 from repohive_sandbox.runner import SandboxRunner
 
+from . import completeness
+from .completeness import Reviewer
 from .contract import TaskContract
 from .tools import FinishArgs
 
@@ -63,6 +66,7 @@ class GateAttempt(Contract):
     diff_lines: int = 0
     verify_status: Literal["passed", "failed", "skipped"] = "skipped"
     verify_summary: list[dict] = Field(default_factory=list)
+    review: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,7 @@ class GateOutcome:
     verify_status: Literal["passed", "failed", "skipped"]
     verify_logs: tuple[GateCommandOutput, ...]
     attempt_record: GateAttempt
+    review: dict | None = None
 
 
 async def evaluate_completion_gate(
@@ -98,9 +103,13 @@ async def evaluate_completion_gate(
     task_key: str | None,
     edits_made: int,
     commands_after_last_edit: list[CommandRecord],
+    reviewer: Reviewer | None = None,
 ) -> GateOutcome:
-    """Validate actual workspace diff, policy scope, repo verify commands, and criteria evidence."""
+    """Validate actual workspace diff, policy scope, repo verify commands, completeness
+    (no placeholders, referenced artifacts real and built), criteria evidence, and an
+    independent model review of the diff against every acceptance criterion."""
     reasons: list[str] = []
+    review_record: dict | None = None
 
     if agent == "build":
         if not task_key or (finish_args.task_key and finish_args.task_key != task_key):
@@ -164,9 +173,7 @@ async def evaluate_completion_gate(
     paths: list[str] = []
     if patch.strip():
         stats = (
-            await runner.exec(
-                f"git diff --cached --no-renames --numstat -z {config.base_sha} --"
-            )
+            await runner.exec(f"git diff --cached --no-renames --numstat -z {config.base_sha} --")
         ).check()
         binary_paths: list[str] = []
         for row in stats.stdout.rstrip(b"\0").split(b"\0"):
@@ -180,9 +187,7 @@ async def evaluate_completion_gate(
             else:
                 diff_lines += int(added) + int(removed)
         if binary_paths:
-            reasons.append(
-                f"Binary file modifications are not allowed: {', '.join(binary_paths)}"
-            )
+            reasons.append(f"Binary file modifications are not allowed: {', '.join(binary_paths)}")
         else:
             try:
                 check_scope(config.policy, agent, paths, diff_lines, task_scope=scope)
@@ -204,18 +209,53 @@ async def evaluate_completion_gate(
                     changes[p] = await runner.read_file(p) if entry else None
 
     # 6. Check evidence for issue/task acceptance criteria.
-    issue_criteria = [c for c in contract.acceptance_criteria if c.required and c.source != "policy"]
-    if issue_criteria:
-        missing = [
-            f"{c.id} ({c.description})"
-            for c in issue_criteria
-            if not str(finish_args.criteria_evidence.get(c.id) or "").strip()
-        ]
-        if missing:
+    reasons.extend(completeness.check_criteria_evidence(contract, finish_args.criteria_evidence))
+
+    # 6b. Completeness: reject placeholder/stub/TODO deliverables, missing or fake generated
+    #     artifacts, and criteria that can be checked deterministically (size limits, tests).
+    if patch.strip() and changes:
+        base = await completeness.base_contents(runner, config.base_sha, sorted(changes))
+        reasons.extend(completeness.find_placeholder_markers(patch, base))
+        reasons.extend(await completeness.check_referenced_artifacts(runner, contract, changes))
+        reasons.extend(completeness.check_criteria_deterministically(contract, changes))
+        if (
+            completeness.task_involves_build(contract)
+            and config.policy.verify.commands
+            and verify_status != "passed"
+            and not any("Verification" in r for r in reasons)
+        ):
             reasons.append(
-                "Missing observed evidence in criteria_evidence for required criteria: "
-                + "; ".join(missing)
+                "This task involves build or generated artifacts, so repository verification "
+                "must run and pass on the changed tree."
             )
+
+    # 6c. Independent model review of the diff against every acceptance criterion.
+    if not reasons and patch.strip() and changes and contract.requires_substantive_diff:
+        if reviewer is None:
+            reasons.append(
+                "Independent completion review is not configured; cannot accept the change."
+            )
+        else:
+            verify_text = (
+                "\n\n".join(
+                    f"$ {log.command}\nexit {log.exit_code}\n{log.output[-3000:]}"
+                    for log in verify_logs
+                )
+                or f"verify status: {verify_status}"
+            )
+            try:
+                review = await reviewer(contract, patch, changes, verify_text)
+            except TokenBudgetExceeded:
+                # No budget left for a review call (e.g. budget-exhausted salvage). The
+                # deterministic completeness checks above still applied.
+                review_record = {"skipped": "token budget exhausted before independent review"}
+            except Exception as exc:  # review failure must not silently pass
+                reasons.append(
+                    f"Independent completion review could not be completed: {type(exc).__name__}: {exc}"
+                )
+            else:
+                review_record = review.model_dump(mode="json")
+                reasons.extend(completeness.review_reasons(contract, review))
 
     # 7. Require at least one verification or sandbox command after the last file edit when no
     #    repository verify commands are configured.
@@ -242,6 +282,7 @@ async def evaluate_completion_gate(
         diff_lines=diff_lines,
         verify_status=verify_status,
         verify_summary=verify_summary,
+        review=review_record,
     )
     return GateOutcome(
         accepted=accepted,
@@ -254,4 +295,5 @@ async def evaluate_completion_gate(
         verify_status=verify_status,
         verify_logs=tuple(verify_logs),
         attempt_record=attempt_record,
+        review=review_record,
     )

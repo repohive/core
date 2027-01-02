@@ -128,7 +128,7 @@ async def test_tool_loop_verifies_real_tree_and_proposes_pr(runner, checkout):
     assert result.changes["app.py"] == "x = 1\n"
     assert result.report.files_changed == ["app.py"]
     assert [a.kind for a in result.write_plan] == ["commit_files", "open_pr"]
-    assert result.prompt_tokens == 80 and runner.directory is None
+    assert result.prompt_tokens == 90 and runner.directory is None
 
 
 async def test_router_retry_fallback_byok_and_budget():

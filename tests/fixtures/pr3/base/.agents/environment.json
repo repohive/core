@@ -1,0 +1,9 @@
+{
+  "baseImage": "node:22-slim",
+  "setupCommands": [],
+  "envAllowlist": [],
+  "networkAllowlist": [
+    "registry.npmjs.org"
+  ],
+  "timeoutSeconds": 900
+}

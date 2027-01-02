@@ -14,8 +14,9 @@ def sanitize_output(text: str, mode: str = "neutralize") -> str:
     text = re.sub(r"<[^>]*>", "", text)
     # Disable Markdown images (including reference links), links and GFM autolinks.
     text = text.replace("[", "［").replace("]", "］")
-    text = re.sub(r"(?i)\b(https?|ftp|mailto|data):", r"\1：", text)
-    text = re.sub(r"(?i)\bwww\.", "www．", text)
+    # Keep legitimate web links intact so issue comments and PR bodies stay clickable.
+    # Neutralize executable or inline schemes, which must never become active links.
+    text = re.sub(r"(?i)\b(javascript|vbscript|data|file):", r"\1：", text)
     return neutralize_mentions(text, mode)
 
 
